@@ -35,6 +35,10 @@ local CFG = {
     WitchPath = nil,                -- ví dụ {"Workspace","NPCs","Witch"}; chưa xác nhận
     CandyReader = nil,              -- function() return cur, max end; nil = dò TextLabel dạng "x/500"
     RecordNameFilter = nil,         -- ví dụ {"shop","buy"}; nil = ghi mọi remote (đã lọc spam)
+    RecordIgnoreNames = {           -- remote ồn thấy trong log của bạn: gọi liên tục, không phải lệnh mua
+        footstep = true,
+        GetPing = true,
+    },
     BuyFunction = nil,              -- function(tênMón) ... end; nếu đặt thì dùng thay cho lệnh đã ghi
                                     -- (dành cho trường hợp executor không hook được; bạn tự biết cách mua)
 
@@ -180,7 +184,7 @@ end
 genv.GPO_CS_OnRemote = function(self, method, ...)
     if not state.recording or typeof(self) ~= "Instance" then return end
     if not (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then return end
-    if spamBlocked[self] or not nameMatches(self.Name) then return end
+    if spamBlocked[self] or CFG.RecordIgnoreNames[self.Name] or not nameMatches(self.Name) then return end
     local now = os.clock()
     local list = rate[self] or {}
     rate[self] = list
@@ -198,7 +202,7 @@ genv.GPO_CS_OnRemote = function(self, method, ...)
     local p = pathOf(self)
     if not p then return end
     captured[#captured + 1] = { remote = p, method = method, n = n, args = encArgs }
-    if #captured > 20 then table.remove(captured, 1) end
+    if #captured > 50 then table.remove(captured, 1) end
     log("bắt:", table.concat(p, "."), method, "args:", n)
 end
 
