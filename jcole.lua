@@ -894,6 +894,32 @@ local function buyOne(it, label)
     return ok, err
 end
 
+local function nearWitch(witch)
+    local h = hrp()
+    return h ~= nil and (h.Position - witch:GetPivot().Position).Magnitude <= CFG.WalkStopDistance + 3
+end
+
+local function interactWitch(witch)
+    if CFG.InteractWithWitch and fireproximityprompt then
+        local pp = witch:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if pp then pcall(fireproximityprompt, pp); task.wait(CFG.AfterInteractDelay) end
+    end
+end
+
+-- Bị đánh văng khỏi witch giữa chừng: chờ hết choáng, đi lại tới witch, bấm prompt lại. false nếu không quay lại được.
+local function ensureAtWitch(witch)
+    for _ = 1, 3 do
+        local hum = humanoid()
+        if hum and isImmobile(hum) then waitMobile() end
+        if not hrp() then return false end
+        if nearWitch(witch) then return true end
+        log("bị đẩy ra xa witch: đi lại để mua tiếp")
+        if not moveTo(witch:GetPivot(), CFG.WalkStopDistance, witch) then return false end
+        interactWitch(witch)
+    end
+    return nearWitch(witch)
+end
+
 local function buyAll()
     local witch = findWitch()
     if not witch then log("không tìm thấy witch; đặt CFG.WitchPath"); return false end
@@ -901,10 +927,7 @@ local function buyAll()
     local origin = h0 and h0.CFrame
     if not origin then return false end
     if not moveTo(witch:GetPivot(), CFG.WalkStopDistance, witch) then return false end
-    if CFG.InteractWithWitch and fireproximityprompt then
-        local pp = witch:FindFirstChildWhichIsA("ProximityPrompt", true)
-        if pp then pcall(fireproximityprompt, pp); task.wait(CFG.AfterInteractDelay) end
-    end
+    interactWitch(witch)
 
     local list = items
     if CFG.BuyFunction then
@@ -928,11 +951,17 @@ local function buyAll()
     end
     local repeatBuy = picked and CFG.BuyMax
 
+    local lost = false
     for i, it in ipairs(list) do
-        if not state.enabled then break end
+        if not state.enabled or lost then break end
         local label = it.label or ("#" .. i)
-        local bought = 0
+        local bought, displacedTries = 0, 0
         while state.enabled do
+            if not ensureAtWitch(witch) then
+                log("không quay lại được witch: dừng lượt mua này (kẹo còn lại giữ cho lần sau)")
+                lost = true
+                break
+            end
             local before = readCandy()
             local price = learnedCost[label] or CFG.Prices[label]
             if (noDeduct[label] or 0) >= 2 then
@@ -942,6 +971,7 @@ local function buyAll()
                 if bought == 0 then log("bỏ qua", label, "(không đủ kẹo; giá:", price .. ")") end
                 break
             end
+            local again = false
             local ok, err = buyOne(it, label)
             if not ok then
                 log("lỗi khi mua", label, tostring(err))
@@ -956,6 +986,11 @@ local function buyAll()
                     noDeduct[label] = 0
                     bought = bought + 1
                     log("mua", label, "-> kẹo", before, "=>", after)
+                elseif displacedTries < 3 and (os.clock() - lastHurt < 3 or not nearWitch(witch)) then
+                    -- không trừ kẹo vì vừa bị đánh/đẩy ra xa (server có thể từ chối do xa witch): thử lại, không tính là "đã sở hữu"
+                    displacedTries = displacedTries + 1
+                    again = true
+                    log("mua", label, "không trừ kẹo do bị đánh/đẩy ra xa: thử lại", displacedTries .. "/3")
                 else
                     if before >= CFG.StrikeMinCandy then
                         noDeduct[label] = (noDeduct[label] or 0) + 1
@@ -968,7 +1003,7 @@ local function buyAll()
                 log("mua", label, "(không đọc được kẹo để xác nhận; chỉ mua 1 lần)")
                 break
             end
-            if not repeatBuy or bought >= CFG.MaxBuyPerItem then break end
+            if not again and (not repeatBuy or bought >= CFG.MaxBuyPerItem) then break end
         end
         if bought > 1 then log("tổng cộng đã mua", bought, "x", label) end
     end
