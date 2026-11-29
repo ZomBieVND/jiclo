@@ -1489,6 +1489,57 @@ local function testWalk()
     end)
 end
 
+-- Dò kẹo: liệt kê nơi có thể chứa số kẹo (giá trị/thuộc tính trên player + nhãn chữ trong PlayerGui)
+local function probeCandy()
+    log("--- dò kẹo ---")
+    local pg = lp:FindFirstChildOfClass("PlayerGui")
+    local function shown(d)
+        local c = d
+        while c and c ~= game do
+            if c:IsA("GuiObject") and not c.Visible then return false end
+            if c:IsA("ScreenGui") and not c.Enabled then return false end
+            c = c.Parent
+        end
+        return true
+    end
+    local function hit(name)
+        local l = tostring(name):lower()
+        return l:find("candy", 1, true) or l:find("candies", 1, true) or l:find("kẹo", 1, true)
+    end
+    local nv = 0
+    for k, v in pairs(lp:GetAttributes()) do
+        if hit(k) and nv < 8 then nv = nv + 1; log("thuộc tính player:", k, "=", tostring(v)) end
+    end
+    for _, d in ipairs(lp:GetDescendants()) do
+        if nv >= 8 then break end
+        if d:IsA("ValueBase") and not (pg and d:IsDescendantOf(pg)) and hit(d.Name) then
+            nv = nv + 1
+            local ok, val = pcall(function() return d.Value end)
+            log("giá trị:", (d:GetFullName():gsub("^Players%.[^%.]+%.", "")), "=", ok and tostring(val) or "?")
+        end
+    end
+    local list = {}
+    if pg then
+        for _, d in ipairs(pg:GetDescendants()) do
+            if (d:IsA("TextLabel") or d:IsA("TextButton")) and d ~= ui.log then
+                local txt = d.Text:gsub("<[^>]+>", "")
+                local slash = txt:match("%d+%s*/%s*%d+")
+                if slash or hit(txt) then
+                    local vis = shown(d)
+                    local score = (txt:match("/%s*500") and 3 or 0) + (hit(txt) and 2 or 0) + (vis and 1 or 0)
+                    list[#list + 1] = { score = score, line = string.format("%s | '%s' | %s",
+                        (d:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", "")), txt:sub(1, 36), vis and "hiện" or "ẨN") }
+                end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.score > b.score end)
+    for i = 1, math.min(#list, 20) do log("nhãn:", list[i].line) end
+    if #list == 0 and nv == 0 then
+        log("không thấy gì: mở giao diện có hiện số kẹo (shop/túi đồ) rồi bấm Kiểm tra lại")
+    end
+end
+
 -- Mua thử: chạy đúng một lượt mua (đi tới witch, mua, quay về) ngay bây giờ, không cần kẹo đầy.
 -- Bấm "Dừng thử" (nút Thử đi witch) để hủy giữa chừng.
 local function testBuy()
@@ -1515,6 +1566,8 @@ local function selfTest()
     log("executor:", en or "không rõ")
     local cur, max = readCandy()
     log("kẹo:", cur and (cur .. "/" .. max) or "KHÔNG đọc được (đặt CFG.CandyReader)")
+    if cur and candyLabel then log("nhãn kẹo đang dùng:", (candyLabel:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", ""))) end
+    if not cur then probeCandy() end
     local w = findWitch()
     log("witch:", w and w:GetFullName() or "KHÔNG tìm thấy (đặt CFG.WitchPath)")
     log("món đã lưu:", #items, "| ghi:", state.recording, "| auto:", state.enabled)
