@@ -3,13 +3,15 @@
 -- Luau executor script. Chưa được chạy thử trong game.
 --
 -- Điều khiển bằng bảng nút trên màn hình (kéo thanh tiêu đề để di chuyển, nút "–" để thu nhỏ).
--- Phím tắt cho bàn phím vẫn còn: F6 auto, F7 ghi, F8 lưu món, F10 tạo từ mẫu, Home xóa.
+-- Phím tắt cho bàn phím vẫn còn: F6 auto, F7 ghi, F8 lưu món, F9 gõ cửa, F10 tạo từ mẫu, Home xóa.
 --
 -- Cách dùng nhanh:
 --   1. Bấm "Kiểm tra" xem đọc được kẹo, tìm được witch, executor có đủ hàm không.
 --   2. Đến witch, bấm "Ghi", mua thủ công MỘT món nhiều từ (vd Ghost Face Costume),
 --      bấm "Tạo từ mẫu", rồi bấm "Ghi" lần nữa để tắt ghi.
 --   3. Bấm "Auto" để bật.
+--   4. (Mới) Bấm "Dò cửa" gần một nhà xem script nhận ra prompt gõ cửa chưa, rồi bấm "Gõ cửa" (F9).
+--      Khi Auto + Gõ cửa cùng BẬT: kẹo chưa đầy thì đi gõ cửa nhà gần nhất, đầy thì đến witch mua rồi quay lại gõ tiếp.
 --   Cần gửi log cho mình: bấm "Copy log" rồi dán vào chat.
 
 local Players = game:GetService("Players")
@@ -63,12 +65,26 @@ local CFG = {
     },
     Skip = {},                      -- ví dụ { ["Lantern"] = true }
 
+    -- Gõ cửa xin kẹo. Script tìm ProximityPrompt có chữ khớp Keywords (ActionText/ObjectText/tên cha).
+    -- Chưa biết prompt gõ cửa trong GPO tên gì: bấm "Dò cửa" xem log, rồi chỉnh Keywords/Filter.
+    Door = {
+        Keywords = { "knock", "trick", "treat", "candy" },
+        Exclude = { "witch", "shop" },   -- bỏ qua prompt có các chữ này
+        Filter = nil,                    -- function(prompt) return true/false end; nếu đặt thì dùng thay Keywords/Exclude
+        Revisit = 120,                   -- giây trước khi gõ lại cùng một cửa (chưa biết thời gian hồi của game)
+        NoGainExtra = 300,               -- gõ mà kẹo không tăng: chờ thêm bấy nhiêu giây trước khi thử lại cửa đó
+        AfterKnock = 1.2,                -- chờ sau mỗi lần gõ (có jitter) để kẹo cập nhật
+        RescanEvery = 30,                -- giây giữa hai lần quét lại workspace tìm cửa
+        MaxDistance = nil,               -- nil = không giới hạn; đặt số (studs) để chỉ gõ cửa trong bán kính này
+    },
+
     Keys = {
         Toggle = Enum.KeyCode.F6,
         Record = Enum.KeyCode.F7,
         SaveLast = Enum.KeyCode.F8,
         BuildTemplate = Enum.KeyCode.F10,
         Clear = Enum.KeyCode.Home,
+        Door = Enum.KeyCode.F9,
     },
 }
 
@@ -78,7 +94,7 @@ if genv.GPO_CS_Unload then pcall(genv.GPO_CS_Unload) end
 local lp = Players.LocalPlayer
 local conns = {}
 local ui = {}
-local state = { enabled = false, recording = false, busy = false, testing = false }
+local state = { enabled = false, recording = false, busy = false, testing = false, doors = false }
 local items = {}            -- các lệnh mua đã lưu
 local captured = {}         -- các lệnh remote vừa bắt được khi đang ghi
 local rate = {}             -- chống spam: remote -> danh sách thời điểm
@@ -655,6 +671,144 @@ local function buyAll()
     return true
 end
 
+-- ===== Gõ cửa xin kẹo =====
+local doorVisited = {}          -- prompt -> thời điểm gõ gần nhất (có thể là tương lai nếu bị phạt chờ)
+local doorCache, doorCacheAt = {}, -1e9
+local doorIdleLogAt = -1e9
+local doorKnocks = 0
+
+local function promptText(pp)
+    local parts = { pp.ActionText, pp.ObjectText, pp.Name }
+    local cur, depth = pp.Parent, 0
+    while cur and cur ~= workspace and depth < 4 do
+        parts[#parts + 1] = cur.Name
+        cur = cur.Parent
+        depth = depth + 1
+    end
+    return table.concat(parts, " "):lower()
+end
+
+-- Trả về vị trí world của prompt và part để loại khỏi raycast
+local function promptPos(pp)
+    local p = pp.Parent
+    if not p then return nil end
+    if p:IsA("BasePart") then return p.Position, p end
+    if p:IsA("Attachment") then return p.WorldPosition, p.Parent end
+    if p:IsA("Model") then return p:GetPivot().Position, p end
+    local b = p:FindFirstAncestorWhichIsA("BasePart")
+    if b then return b.Position, b end
+end
+
+local function isDoorPrompt(pp)
+    if CFG.Door.Filter then
+        local ok, r = pcall(CFG.Door.Filter, pp)
+        return ok and r == true
+    end
+    local txt = promptText(pp)
+    for _, bad in ipairs(CFG.Door.Exclude) do
+        if txt:find(bad, 1, true) then return false end
+    end
+    for _, kw in ipairs(CFG.Door.Keywords) do
+        if txt:find(kw, 1, true) then return true end
+    end
+    return false
+end
+
+local function scanDoors(force)
+    local now = os.clock()
+    if not force and #doorCache > 0 and now - doorCacheAt < CFG.Door.RescanEvery then return doorCache end
+    local out = {}
+    for i, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and not (lp.Character and d:IsDescendantOf(lp.Character)) and isDoorPrompt(d) then
+            out[#out + 1] = d
+        end
+        if i % 5000 == 0 then task.wait() end   -- tránh đơ khung hình khi map lớn
+    end
+    doorCache, doorCacheAt = out, os.clock()
+    return out
+end
+
+-- Cửa gần nhất chưa gõ (hoặc đã hết thời gian chờ gõ lại)
+local function nextDoor()
+    local h = hrp()
+    if not h then return nil end
+    local now, best, bestD = os.clock(), nil, math.huge
+    for _, pp in ipairs(scanDoors()) do
+        if pp.Parent and pp.Enabled then
+            local last = doorVisited[pp]
+            if not last or now - last >= CFG.Door.Revisit then
+                local pos = promptPos(pp)
+                if pos then
+                    local d = (pos - h.Position).Magnitude
+                    if d < bestD and (not CFG.Door.MaxDistance or d <= CFG.Door.MaxDistance) then
+                        best, bestD = pp, d
+                    end
+                end
+            end
+        end
+    end
+    return best, bestD
+end
+
+-- Đi tới một cửa, gõ (kích prompt), kiểm tra kẹo có tăng không. Mỗi lần gọi xử lý đúng MỘT cửa.
+local function knockNext()
+    local pp = nextDoor()
+    if not pp then
+        if os.clock() - doorIdleLogAt > 30 then
+            doorIdleLogAt = os.clock()
+            local n = #scanDoors(true)
+            log(n == 0 and "gõ cửa: không thấy prompt cửa nào (bấm 'Dò cửa' để xem prompt quanh bạn)"
+                or "gõ cửa: hết cửa chưa gõ, đợi hết thời gian chờ gõ lại")
+        end
+        task.wait(3)
+        return false
+    end
+    local pos, part = promptPos(pp)
+    local stop = math.min(CFG.WalkStopDistance, math.max(pp.MaxActivationDistance - 2, 2))
+    local before = readCandy()
+    markAction("door")
+    if not moveTo(CFrame.new(pos), stop, part) then
+        doorVisited[pp] = os.clock()    -- không đi tới được: tạm bỏ qua cửa này
+        return false
+    end
+    if not (state.enabled and state.doors) or not pp.Parent then return false end
+
+    markAction("knock")
+    local okF, errF = pcall(function()
+        if pp.HoldDuration > 0 then
+            pp:InputHoldBegin()
+            task.wait(pp.HoldDuration + 0.15)
+            pp:InputHoldEnd()
+        elseif fireproximityprompt then
+            fireproximityprompt(pp)
+        else
+            pp:InputHoldBegin()
+            task.wait(0.1)
+            pp:InputHoldEnd()
+        end
+    end)
+    doorVisited[pp] = os.clock()
+    if not okF then
+        log("gõ cửa lỗi:", tostring(errF))
+        return false
+    end
+    doorKnocks = doorKnocks + 1
+    jwait(CFG.Door.AfterKnock)
+    local after = readCandy()
+    if before and after then
+        if after > before then
+            log(string.format("gõ cửa #%d: +%d kẹo (%d/%d) | %s", doorKnocks, after - before, after,
+                CFG.CandyMax, pp.Parent.Name))
+        else
+            doorVisited[pp] = os.clock() + CFG.Door.NoGainExtra
+            log(string.format("gõ cửa #%d: kẹo không tăng (%d) | %s, tạm bỏ cửa này", doorKnocks, after, pp.Parent.Name))
+        end
+    else
+        log(string.format("gõ cửa #%d: %s (không đọc được kẹo để xác nhận)", doorKnocks, pp.Parent.Name))
+    end
+    return true
+end
+
 -- ===== Vòng lặp chính =====
 local alive, fails = true, 0
 task.spawn(function()
@@ -696,6 +850,13 @@ task.spawn(function()
                         fails = 0
                     end
                 end
+            elseif state.doors then
+                state.busy = true
+                genv.GPO_CandyShopBusy = true
+                local ok, err = pcall(knockNext)
+                state.busy = false
+                genv.GPO_CandyShopBusy = false
+                if not ok then log("lỗi gõ cửa:", err); task.wait(3) end
             end
         end
     end
@@ -826,6 +987,46 @@ local function selfTest()
     end
     table.sort(missing)
     log("thiếu hàm executor:", #missing == 0 and "không" or table.concat(missing, ", "))
+end
+
+local function toggleDoors()
+    state.doors = not state.doors
+    if state.doors then doorCacheAt = -1e9 end
+    local note = (state.doors and not state.enabled) and " (cần bật Auto để chạy)" or ""
+    log("gõ cửa: " .. (state.doors and "BẬT" or "TẮT") .. note)
+    if ui.refresh then ui.refresh() end
+end
+
+-- Liệt kê prompt cửa script nhận ra; nếu không có thì liệt kê mọi prompt trong 60 studs để chỉnh Keywords
+local function probeDoors()
+    local h = hrp()
+    local list = scanDoors(true)
+    log("dò cửa: khớp", #list, "prompt")
+    local rows = {}
+    for _, pp in ipairs(list) do
+        local pos = promptPos(pp)
+        rows[#rows + 1] = { pp = pp, d = (h and pos) and (pos - h.Position).Magnitude or math.huge }
+    end
+    table.sort(rows, function(a, b) return a.d < b.d end)
+    for i = 1, math.min(#rows, 4) do
+        local pp = rows[i].pp
+        log(string.format("  %.0fst %s '%s' '%s' hold=%s", rows[i].d, pp:GetFullName(), pp.ActionText, pp.ObjectText,
+            tostring(pp.HoldDuration)))
+    end
+    if #rows == 0 and h then
+        local near = {}
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then
+                local pos = promptPos(d)
+                if pos and (pos - h.Position).Magnitude <= 60 then near[#near + 1] = d end
+            end
+        end
+        log("không khớp prompt nào; trong 60 studs có", #near, "prompt:")
+        for i = 1, math.min(#near, 6) do
+            log(string.format("  %s '%s' '%s'", near[i]:GetFullName(), near[i].ActionText, near[i].ObjectText))
+        end
+        log("=> đứng gần một cửa nhà rồi bấm Dò cửa, sau đó Copy log gửi mình")
+    end
 end
 
 -- ===== Giao diện cảm ứng =====
@@ -969,6 +1170,8 @@ local function buildGui()
     mkBtn("Protection", 1, 2, printProtectionStatus)
     mkBtn("Gỡ", 2, 2, function() genv.GPO_CS_Unload() end)
     local btnTest = mkBtn("Thử đi witch", 0, 3, testWalk)
+    local btnDoor = mkBtn("Gõ cửa: TẮT", 1, 3, toggleDoors)
+    mkBtn("Dò cửa", 2, 3, probeDoors)
 
     -- thanh kéo tốc độ đi bộ (kéo hết bên trái = mặc định của game)
     local sy = y0 + 4 * ROWH + 2
@@ -1053,6 +1256,8 @@ local function buildGui()
         btnRec.BackgroundColor3 = state.recording and Color3.fromRGB(170, 60, 60) or OFF
         btnTest.Text = state.testing and "Dừng thử" or "Thử đi witch"
         btnTest.BackgroundColor3 = state.testing and Color3.fromRGB(170, 120, 40) or OFF
+        btnDoor.Text = state.doors and "Gõ cửa: BẬT" or "Gõ cửa: TẮT"
+        btnDoor.BackgroundColor3 = state.doors and ON or OFF
     end
     ui.refresh()
 end
@@ -1071,6 +1276,7 @@ conns[#conns + 1] = UIS.InputBegan:Connect(function(input, processed)
     elseif k == CFG.Keys.SaveLast then saveLast()
     elseif k == CFG.Keys.BuildTemplate then buildFromTemplate()
     elseif k == CFG.Keys.Clear then clearAll()
+    elseif k == CFG.Keys.Door then toggleDoors()
     end
 end)
 
@@ -1079,6 +1285,7 @@ genv.GPO_CS_Unload = function()
     state.enabled = false
     state.recording = false
     state.testing = false
+    state.doors = false
     genv.GPO_CS_OnRemote = nil
     genv.GPO_CS_Guard = nil
     for _, c in ipairs(conns) do c:Disconnect() end
