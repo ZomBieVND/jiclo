@@ -978,10 +978,10 @@ local function buyAll()
 
     local lost = false
     for i, it in ipairs(list) do
-        if not state.enabled or lost then break end
+        if not (state.enabled or state.testing) or lost then break end
         local label = it.label or ("#" .. i)
         local bought, displacedTries = 0, 0
-        while state.enabled do
+        while state.enabled or state.testing do
             if not ensureAtWitch(witch) then
                 log("không quay lại được witch: dừng lượt mua này (kẹo còn lại giữ cho lần sau)")
                 lost = true
@@ -1489,6 +1489,27 @@ local function testWalk()
     end)
 end
 
+-- Mua thử: chạy đúng một lượt mua (đi tới witch, mua, quay về) ngay bây giờ, không cần kẹo đầy.
+-- Bấm "Dừng thử" (nút Thử đi witch) để hủy giữa chừng.
+local function testBuy()
+    if state.busy then return log("mua thử: đang bận") end
+    if #items == 0 and not CFG.BuyFunction then
+        return log("mua thử: chưa có món nào (Ghi -> mua tay -> Tạo từ mẫu)")
+    end
+    state.testing = true
+    state.busy = true
+    if ui.refresh then ui.refresh() end
+    task.spawn(function()
+        log("mua thử: bắt đầu")
+        local ok, err = pcall(buyAll)
+        if not ok then log("mua thử: lỗi", err) end
+        log("mua thử: xong")
+        state.testing = false
+        state.busy = false
+        if ui.refresh then ui.refresh() end
+    end)
+end
+
 local function selfTest()
     local en = identifyexecutor and select(1, identifyexecutor())
     log("executor:", en or "không rõ")
@@ -1718,7 +1739,7 @@ local function buildGui()
     mkBtn("Kiểm tra", 1, 1, selfTest)
     mkBtn("Copy log", 2, 1, copyLog)
     mkBtn("Xóa DS", 0, 2, clearAll)
-    mkBtn("Protection", 1, 2, printProtectionStatus)
+    mkBtn("Mua thử", 1, 2, testBuy)
     mkBtn("Gỡ", 2, 2, function() genv.GPO_CS_Unload() end)
     local btnTest = mkBtn("Thử đi witch", 0, 3, testWalk)
     local btnDoor = mkBtn("Gõ cửa: TẮT", 1, 3, toggleDoors)
