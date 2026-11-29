@@ -51,6 +51,7 @@ local CFG = {
                                     -- (thanh kéo trong menu cũng đổi giá trị này và được lưu vào file)
     SpeedSliderMax = 50,            -- giá trị lớn nhất của thanh kéo tốc độ trong menu (chưa tinh chỉnh)
     ReturnAfterBuy = true,
+    AntiAFK = true,                 -- chống bị kick vì đứng yên 20 phút (không có thao tác): tự giả lập một cú bấm khi Roblox báo Idled
     InteractWithWitch = true,       -- bấm ProximityPrompt của witch nếu tìm thấy
     AfterInteractDelay = 1.0,
     MaxRetries = 3,
@@ -249,6 +250,27 @@ local function loadItems()
                 CFG.WalkSpeedOverride = nil
             end
         end
+    end
+end
+
+-- ===== Anti-AFK =====
+-- Roblox kick sau 20 phút không có thao tác. Script đi bộ bằng code nên không tính là thao tác;
+-- khi Roblox báo Idled (không có input), giả lập một cú bấm để đặt lại bộ đếm.
+local afkCount = 0
+do
+    local okVU, VirtualUser = pcall(function() return game:GetService("VirtualUser") end)
+    if not okVU or not VirtualUser then
+        log("anti-AFK: không lấy được VirtualUser, tính năng không hoạt động")
+    else
+        conns[#conns + 1] = lp.Idled:Connect(function()
+            if not CFG.AntiAFK then return end
+            local ok, err = pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new(0, 0))
+            end)
+            afkCount = afkCount + 1
+            if ok then log("anti-AFK: đã chống treo máy, lần", afkCount) else log("anti-AFK lỗi:", err) end
+        end)
     end
 end
 
@@ -1704,6 +1726,7 @@ end
 local function selfTest()
     local en = identifyexecutor and select(1, identifyexecutor())
     log("executor:", en or "không rõ")
+    log("anti-AFK:", CFG.AntiAFK and "bật" or "tắt", "| đã kích hoạt", afkCount, "lần")
     local cur, max = readCandy()
     log("kẹo:", cur and (cur .. "/" .. max) or "KHÔNG đọc được (đặt CFG.CandyReader)")
     if cur and candyLabel then log("nhãn kẹo đang dùng:", (candyLabel:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", ""))) end
