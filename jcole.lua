@@ -30,7 +30,13 @@ local CFG = {
     WalkWaypointTimeout = 4,        -- giây tối đa cho mỗi waypoint trước khi coi là kẹt (chưa tinh chỉnh)
     WalkMaxRetries = 5,             -- số lần tính lại đường cho mỗi điểm đích
     WalkTotalTimeout = 90,          -- giây tối đa cho cả chặng đi
-    WalkAgent = { AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, AgentCanClimb = true },  -- chung chung, chưa chỉnh theo nhân vật GPO
+    WalkAgent = { AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, AgentCanClimb = true,
+                  WaypointSpacing = 12 },  -- chung chung, chưa chỉnh theo nhân vật GPO; spacing lớn = ít waypoint, đi mượt hơn
+    WalkReachRadius = 3,            -- coi là đã tới waypoint khi cách bấy nhiêu studs (theo mặt phẳng) rồi đi tiếp ngay, không dừng
+    WalkSpeedOverride = nil,        -- nil = giữ WalkSpeed của game. Đặt số (vd 24) để tạm đổi WalkSpeed lúc đi rồi khôi phục;
+                                    -- game có thể ghi đè lại hoặc kiểm tra tốc độ, chưa kiểm chứng trong GPO
+                                    -- (thanh kéo trong menu cũng đổi giá trị này và được lưu vào file)
+    SpeedSliderMax = 50,            -- giá trị lớn nhất của thanh kéo tốc độ trong menu (chưa tinh chỉnh)
     ReturnAfterBuy = true,
     InteractWithWitch = true,       -- bấm ProximityPrompt của witch nếu tìm thấy
     AfterInteractDelay = 1.0,
@@ -163,7 +169,7 @@ end
 
 local function saveItems()
     if not writefile then return log("executor không có writefile: danh sách chỉ giữ trong phiên này") end
-    local ok, err = pcall(writefile, CFG.SaveFile, HttpService:JSONEncode({ items = items }))
+    local ok, err = pcall(writefile, CFG.SaveFile, HttpService:JSONEncode({ items = items, speed = CFG.WalkSpeedOverride or 0 }))
     if not ok then log("lưu file lỗi:", err) end
 end
 
@@ -173,6 +179,13 @@ local function loadItems()
     if ok and type(data) == "table" and type(data.items) == "table" then
         items = data.items
         log("đã nạp", #items, "món từ file")
+        if type(data.speed) == "number" then
+            if data.speed > 0 and data.speed <= 200 then
+                CFG.WalkSpeedOverride = data.speed
+            elseif data.speed == 0 then
+                CFG.WalkSpeedOverride = nil
+            end
+        end
     end
 end
 
@@ -392,15 +405,21 @@ local function stopMoving()
     if hum and h then hum:MoveTo(h.Position) end
 end
 
--- Đi tới một waypoint; true nếu tới nơi, false nếu hết giờ, kẹt hoặc bị tắt auto
+-- Đi tới một waypoint; true nếu tới nơi, false nếu hết giờ, kẹt hoặc bị tắt auto.
+-- Không chờ MoveToFinished (gây dừng-chạy ở mỗi waypoint): coi là tới khi cách <= WalkReachRadius rồi đi tiếp.
 local function stepTo(hum, pos, timeout)
-    local done, reached = false, false
-    local conn = hum.MoveToFinished:Connect(function(r) reached = r; done = true end)
     hum:MoveTo(pos)
     local t0 = os.clock()
-    while not done and canWalk() and os.clock() - t0 < timeout do task.wait(0.05) end
-    conn:Disconnect()
-    return reached
+    while canWalk() and os.clock() - t0 < timeout do
+        local h = hrp()
+        if not h then return false end
+        local dx, dz = h.Position.X - pos.X, h.Position.Z - pos.Z
+        if math.sqrt(dx * dx + dz * dz) <= CFG.WalkReachRadius and math.abs(h.Position.Y - pos.Y) < 8 then
+            return true
+        end
+        task.wait(0.03)
+    end
+    return false
 end
 
 -- Đi bộ theo đường tới goal; thành công khi cách finishPos <= stopDist.
@@ -429,7 +448,7 @@ end
 
 -- target: CFrame đích. stopDist: dừng khi cách target.Position bấy nhiêu studs.
 -- ignore: (tùy chọn) Instance của witch; nếu có và không có đường tới đúng chỗ đó thì thử các điểm quanh nó.
-local function moveTo(target, stopDist, ignore)
+local function moveToInner(target, stopDist, ignore)
     if not hrp() then return false end
     local finish = target.Position
     if finish ~= finish or finish.Magnitude > 1e6 then
@@ -455,6 +474,24 @@ local function moveTo(target, stopDist, ignore)
     stopMoving()
     log("không đi bộ tới được đích:", last)
     return false
+end
+
+local function moveTo(target, stopDist, ignore)
+    local hum = humanoid()
+    local oldWS
+    local ov = CFG.WalkSpeedOverride
+    if type(ov) == "number" and ov > 0 and ov <= 200 and hum then
+        oldWS = hum.WalkSpeed
+        hum.WalkSpeed = ov
+    end
+    local ok, res = pcall(moveToInner, target, stopDist, ignore)
+    local hh = humanoid()
+    if oldWS and hh then hh.WalkSpeed = oldWS end
+    if not ok then
+        log("lỗi khi đi bộ:", res)
+        return false
+    end
+    return res
 end
 
 -- ===== Tạo danh sách mua từ một lệnh mẫu =====
@@ -735,8 +772,13 @@ local function testWalk()
             if not moveTo(witch:GetPivot(), CFG.WalkStopDistance, witch) then return false end
             local h = hrp()
             local d = h and (h.Position - witch:GetPivot().Position).Magnitude or -1
+            local el = os.clock() - t0
+            local travelled = h and (h.Position - origin.Position).Magnitude or 0
+            local hum = humanoid()
             log(string.format("thử đi: TỚI NƠI sau %.1fs, cách witch %.1f studs (WalkStopDistance = %s)",
-                os.clock() - t0, d, tostring(CFG.WalkStopDistance)))
+                el, d, tostring(CFG.WalkStopDistance)))
+            log(string.format("thử đi: đường thẳng %.0f studs, trung bình %.1f studs/s, WalkSpeed hiện tại %s",
+                travelled, travelled / math.max(el, 0.1), hum and tostring(hum.WalkSpeed) or "?"))
             if CFG.ReturnAfterBuy and state.testing then
                 local t1 = os.clock()
                 if moveTo(origin, 4) then
@@ -813,7 +855,7 @@ local function buildGui()
         c.Parent = o
     end
 
-    local fullH = 28 + LOGH + 4 * ROWH + 14
+    local fullH = 28 + LOGH + 4 * ROWH + 46 + 14
     local main = Instance.new("Frame")
     main.Size = UDim2.fromOffset(W, fullH)
     main.Position = UDim2.new(0, 8, 0, 60)
@@ -928,6 +970,81 @@ local function buildGui()
     mkBtn("Gỡ", 2, 2, function() genv.GPO_CS_Unload() end)
     local btnTest = mkBtn("Thử đi witch", 0, 3, testWalk)
 
+    -- thanh kéo tốc độ đi bộ (kéo hết bên trái = mặc định của game)
+    local sy = y0 + 4 * ROWH + 2
+    local speedLabel = Instance.new("TextLabel")
+    speedLabel.Position = UDim2.fromOffset(6, sy)
+    speedLabel.Size = UDim2.new(1, -12, 0, 16)
+    speedLabel.BackgroundTransparency = 1
+    speedLabel.TextXAlignment = Enum.TextXAlignment.Left
+    speedLabel.Font = Enum.Font.GothamMedium
+    speedLabel.TextSize = 12
+    speedLabel.TextColor3 = Color3.fromRGB(235, 235, 245)
+    speedLabel.Parent = body
+
+    local track = Instance.new("Frame")
+    track.Position = UDim2.fromOffset(14, sy + 30)
+    track.Size = UDim2.new(1, -28, 0, 6)
+    track.BackgroundColor3 = Color3.fromRGB(70, 70, 86)
+    track.BorderSizePixel = 0
+    track.Parent = body
+    corner(track, 3)
+
+    local knob = Instance.new("Frame")
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Size = UDim2.fromOffset(20, 20)
+    knob.Position = UDim2.new(0, 0, 0.5, 0)
+    knob.BackgroundColor3 = Color3.fromRGB(90, 170, 120)
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    corner(knob, 10)
+
+    local hit = Instance.new("TextButton")
+    hit.Position = UDim2.fromOffset(6, sy + 16)
+    hit.Size = UDim2.new(1, -12, 0, 34)
+    hit.BackgroundTransparency = 1
+    hit.Text = ""
+    hit.AutoButtonColor = false
+    hit.Parent = body
+
+    ui.refreshSpeed = function()
+        local v = CFG.WalkSpeedOverride
+        local frac = type(v) == "number" and math.clamp(v / CFG.SpeedSliderMax, 0, 1) or 0
+        knob.Position = UDim2.new(frac, 0, 0.5, 0)
+        speedLabel.Text = type(v) == "number" and ("Tốc độ đi bộ: " .. v) or "Tốc độ đi bộ: mặc định của game"
+    end
+
+    local function setFromX(x)
+        local w = track.AbsoluteSize.X
+        if w <= 0 then return end
+        local frac = math.clamp((x - track.AbsolutePosition.X) / w, 0, 1)
+        local v = math.floor(frac * CFG.SpeedSliderMax + 0.5)
+        CFG.WalkSpeedOverride = v > 0 and v or nil
+        ui.refreshSpeed()
+    end
+
+    local sliding = false
+    hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            sliding = true
+            setFromX(input.Position.X)
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End and sliding then
+                    sliding = false
+                    saveItems()
+                    log("tốc độ đi bộ:", CFG.WalkSpeedOverride or "mặc định của game")
+                end
+            end)
+        end
+    end)
+    conns[#conns + 1] = UIS.InputChanged:Connect(function(input)
+        if sliding and (input.UserInputType == Enum.UserInputType.Touch
+            or input.UserInputType == Enum.UserInputType.MouseMovement) then
+            setFromX(input.Position.X)
+        end
+    end)
+    ui.refreshSpeed()
+
     local ON, OFF = Color3.fromRGB(40, 130, 70), Color3.fromRGB(52, 52, 64)
     ui.refresh = function()
         btnAuto.Text = state.enabled and "Auto: BẬT" or "Auto: TẮT"
@@ -968,8 +1085,10 @@ genv.GPO_CS_Unload = function()
     if ui.gui then pcall(function() ui.gui:Destroy() end) end
     ui.log = nil
     ui.refresh = nil
+    ui.refreshSpeed = nil
 end
 
 loadItems()
+if ui.refreshSpeed then ui.refreshSpeed() end
 printProtectionStatus()
 log("sẵn sàng. Bấm 'Kiểm tra' trước.")
