@@ -15,7 +15,7 @@
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
-local TweenService = game:GetService("TweenService")
+local PathfindingService = game:GetService("PathfindingService")
 
 local CFG = {
     CandyMax = 500,                 -- từ yêu cầu: "500/500"
@@ -24,8 +24,13 @@ local CFG = {
     BuyDelay = 0.6,                 -- giây giữa hai lần mua (chưa tinh chỉnh)
     ConfirmDelay = 0.4,             -- chờ kẹo cập nhật sau mỗi lần mua (chưa tinh chỉnh)
     StrikeMinCandy = 250,           -- chỉ tính "mua không trừ kẹo" khi kẹo >= số này (chưa tinh chỉnh)
-    MoveMode = "tween",             -- "tween" | "teleport"
-    TweenSpeed = 80,                -- studs/giây (chưa tinh chỉnh)
+    -- Di chuyển: đi bộ bằng PathfindingService + Humanoid:MoveTo (tốc độ do WalkSpeed của game quyết định)
+    WalkStopDistance = 6,           -- dừng khi cách witch bấy nhiêu studs (chưa tinh chỉnh; nên nhỏ hơn MaxActivationDistance của prompt)
+    WalkApproachRadius = 5,         -- nếu không có đường tới đúng chỗ witch, thử 8 điểm quanh witch ở bán kính này
+    WalkWaypointTimeout = 4,        -- giây tối đa cho mỗi waypoint trước khi coi là kẹt (chưa tinh chỉnh)
+    WalkMaxRetries = 5,             -- số lần tính lại đường cho mỗi điểm đích
+    WalkTotalTimeout = 90,          -- giây tối đa cho cả chặng đi
+    WalkAgent = { AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, AgentCanClimb = true },  -- chung chung, chưa chỉnh theo nhân vật GPO
     ReturnAfterBuy = true,
     InteractWithWitch = true,       -- bấm ProximityPrompt của witch nếu tìm thấy
     AfterInteractDelay = 1.0,
@@ -215,7 +220,6 @@ local PROT = {
     LogAllGameRemotes = false,  -- true: log mọi remote do game gọi (giới hạn 1 lần/2s mỗi remote)
     BlockLocalKick = true,
     TripwireStopsAuto = true,
-    MaxSpeed = 120,             -- studs/giây, chưa tinh chỉnh
     Jitter = 0.25,              -- ±25% cho các khoảng chờ
     LogFile = "GPO_CS_Guard.log",
 }
@@ -318,7 +322,7 @@ local function printProtectionStatus()
     log("Chặn report remote: " .. ((next(blockedSet) or next(nameSet)) and "đã cấu hình (chưa xác nhận hiệu quả)"
         or "CHƯA cấu hình (BlockRemotePaths/BlockNameExact trống)"))
     log("Kick cục bộ: " .. (PROT.BlockLocalKick and "chặn (không chặn được kick từ server)" or "tắt"))
-    log("Tốc độ tween tối đa: " .. PROT.MaxSpeed .. " | jitter ±" .. (PROT.Jitter * 100) .. "%")
+    log("Di chuyển: đi bộ bằng pathfinding (không tween/teleport) | jitter ±" .. (PROT.Jitter * 100) .. "%")
     log("Anti-cheat heartbeat / crash fuse / movement reconciler: KHÔNG biết tên trong GPO, chưa xử lý")
 end
 
@@ -363,17 +367,94 @@ local function hrp()
     if h and hum and hum.Health > 0 then return h end
 end
 
-local function moveTo(cf)
-    local h = hrp()
-    if not h then return false end
+local function groundAt(pos, ignore)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ex = {}
+    if lp.Character then ex[#ex + 1] = lp.Character end
+    if ignore then ex[#ex + 1] = ignore end
+    params.FilterDescendantsInstances = ex
+    local r = workspace:Raycast(pos + Vector3.new(0, 8, 0), Vector3.new(0, -40, 0), params)
+    return r and r.Position or pos
+end
+
+local function humanoid()
+    local c = lp.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function canWalk()
+    return state.enabled and hrp() ~= nil
+end
+
+local function stopMoving()
+    local hum, h = humanoid(), hrp()
+    if hum and h then hum:MoveTo(h.Position) end
+end
+
+-- Đi tới một waypoint; true nếu tới nơi, false nếu hết giờ, kẹt hoặc bị tắt auto
+local function stepTo(hum, pos, timeout)
+    local done, reached = false, false
+    local conn = hum.MoveToFinished:Connect(function(r) reached = r; done = true end)
+    hum:MoveTo(pos)
+    local t0 = os.clock()
+    while not done and canWalk() and os.clock() - t0 < timeout do task.wait(0.05) end
+    conn:Disconnect()
+    return reached
+end
+
+-- Đi bộ theo đường tới goal; thành công khi cách finishPos <= stopDist.
+-- Trả về "arrived" | "nopath" | "stuck" | "timeout" | "aborted"
+local function walkPathTo(goal, finishPos, stopDist, deadline)
+    local retries = 0
+    while canWalk() and os.clock() < deadline do
+        local h = hrp()
+        if (h.Position - finishPos).Magnitude <= stopDist then return "arrived" end
+        local path = PathfindingService:CreatePath(CFG.WalkAgent)
+        local okc = pcall(function() path:ComputeAsync(h.Position, goal) end)
+        if not okc or path.Status ~= Enum.PathStatus.Success then return "nopath" end
+        for _, wp in ipairs(path:GetWaypoints()) do
+            local hum = humanoid()
+            if not canWalk() or not hum then return "aborted" end
+            if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+            if not stepTo(hum, wp.Position, CFG.WalkWaypointTimeout) then break end
+            local hh = hrp()
+            if hh and (hh.Position - finishPos).Magnitude <= stopDist then return "arrived" end
+        end
+        retries = retries + 1
+        if retries > CFG.WalkMaxRetries then return "stuck" end
+    end
+    return canWalk() and "timeout" or "aborted"
+end
+
+-- target: CFrame đích. stopDist: dừng khi cách target.Position bấy nhiêu studs.
+-- ignore: (tùy chọn) Instance của witch; nếu có và không có đường tới đúng chỗ đó thì thử các điểm quanh nó.
+local function moveTo(target, stopDist, ignore)
+    if not hrp() then return false end
+    local finish = target.Position
+    if finish ~= finish or finish.Magnitude > 1e6 then
+        log("vị trí đích không hợp lệ")
+        return false
+    end
     markAction("move")
-    if CFG.MoveMode == "teleport" then h.CFrame = cf; return true end
-    local speed = math.max(math.min(CFG.TweenSpeed, PROT.MaxSpeed), 1)
-    local dist = (h.Position - cf.Position).Magnitude
-    local tw = TweenService:Create(h, TweenInfo.new(math.max(dist / speed, 0.1), Enum.EasingStyle.Linear), { CFrame = cf })
-    tw:Play()
-    tw.Completed:Wait()
-    return hrp() ~= nil
+    local candidates = { finish }
+    if ignore then
+        for k = 0, 7 do
+            local a = k * math.pi / 4
+            candidates[#candidates + 1] = groundAt(
+                finish + Vector3.new(math.cos(a), 0, math.sin(a)) * CFG.WalkApproachRadius, ignore)
+        end
+    end
+    local deadline = os.clock() + CFG.WalkTotalTimeout
+    local last = "nopath"
+    for _, goal in ipairs(candidates) do
+        last = walkPathTo(goal, finish, stopDist, deadline)
+        if last == "arrived" then return true end
+        if last == "aborted" or last == "timeout" then break end
+    end
+    stopMoving()
+    log("không đi bộ tới được đích:", last)
+    return false
 end
 
 -- ===== Tạo danh sách mua từ một lệnh mẫu =====
@@ -469,7 +550,7 @@ local function buyAll()
     local h0 = hrp()
     local origin = h0 and h0.CFrame
     if not origin then return false end
-    if not moveTo(witch:GetPivot() * CFrame.new(0, 0, 5)) then return false end
+    if not moveTo(witch:GetPivot(), CFG.WalkStopDistance, witch) then return false end
     if CFG.InteractWithWitch and fireproximityprompt then
         local pp = witch:FindFirstChildWhichIsA("ProximityPrompt", true)
         if pp then pcall(fireproximityprompt, pp); task.wait(CFG.AfterInteractDelay) end
@@ -533,7 +614,7 @@ local function buyAll()
             end
         end
     end
-    if CFG.ReturnAfterBuy and hrp() then moveTo(origin) end
+    if CFG.ReturnAfterBuy and hrp() then moveTo(origin, 4) end
     return true
 end
 
