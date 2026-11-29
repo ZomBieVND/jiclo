@@ -93,10 +93,12 @@ local CFG = {
         ExploreScore = 2, ExploreGroup = 4,   -- nếu không prompt nào đủ MinScore: thử prompt có >= ExploreScore điểm và >= ExploreGroup prompt giống hệt
         Filter = nil,                    -- function(prompt) return true/false end; nếu đặt thì dùng thay cho chấm điểm
         PlanTop = 3,                     -- so đường đi thật của bấy nhiêu cửa gần nhất rồi chọn cửa dễ tới nhất
-        Revisit = 120,                   -- giây trước khi gõ lại cùng một cửa (chưa biết thời gian hồi của game)
-        NoGainExtra = 300,               -- gõ mà kẹo không tăng: chờ thêm bấy nhiêu giây trước khi thử lại cửa đó
+        Revisit = 200,                   -- giây chờ sau khi gõ xong rồi mới gõ lại CÙNG một cửa (tính từ lúc gõ, kể cả ra trick)
+        NoGainExtra = 0,                 -- gõ ra trick (không có kẹo) vẫn là cửa đúng: không phạt. Đặt số > 0 nếu muốn chờ thêm sau mỗi lần trick
+        BadAfterNoGain = 10,             -- chỉ loại một loại prompt khi gõ >= bấy nhiêu lần liên tiếp mà chưa lần nào có kẹo hay tắt prompt
+
         AfterKnock = 1.2,                -- chờ sau mỗi lần gõ (có jitter) để kẹo cập nhật
-        ConfirmExtra = 1.5,              -- nếu kẹo chưa tăng: chờ thêm tối đa bấy nhiêu giây trước khi kết luận "không tăng"
+        ConfirmExtra = 1.0,              -- nếu kẹo chưa tăng: chờ thêm tối đa bấy nhiêu giây trước khi kết luận "không tăng"
         RescanEvery = 30,                -- giây giữa hai lần quét lại workspace tìm cửa
         MaxDistance = nil,               -- nil = không giới hạn; đặt số (studs) để chỉ gõ cửa trong bán kính này
     },
@@ -1089,7 +1091,7 @@ local function scanDoors(force)
             if n >= 10 then s = s + 2 elseif n >= 4 then s = s + 1 end
             local okc = doorSig[e.key] or 0
             if okc >= 2 then s = s + 10 elseif okc == 1 then s = s + 3 end
-            if (sigFail[e.key] or 0) >= 4 and okc == 0 then s = -100 end
+            if (sigFail[e.key] or 0) >= D.BadAfterNoGain and okc == 0 then s = -100 end   -- trick liên tục nên ngưỡng cao
         end
         e.final, e.group = s, n
         e.accepted = s >= D.MinScore and (D.Filter ~= nil or not strict or strictKeys[e.key] == true or s >= 14)
@@ -1250,17 +1252,21 @@ local function knockNext()
 
     local key = doorKey(pp)
     local name = pp.Parent and pp.Parent.Name or "?"
-    if before and after then
-        if after > before then
-            doorFails[pp] = nil
-            doorSig[key] = (doorSig[key] or 0) + 1
-            if doorSig[key] <= 2 or doorSig[key] % 10 == 0 then saveItems() end
-            log(string.format("gõ cửa #%d: +%d kẹo (%d/%d) | %s", doorKnocks, after - before, after, CFG.CandyMax, name))
-        else
-            sigFail[key] = (sigFail[key] or 0) + 1
-            doorVisited[pp] = os.clock() + CFG.Door.NoGainExtra
-            log(string.format("gõ cửa #%d: kẹo không tăng (%d) | %s, tạm bỏ cửa này", doorKnocks, after, name))
-        end
+    local gained = before and after and after > before
+    -- kẹo không tăng = trúng "trick" (vẫn là cửa đúng). Cửa tự tắt sau khi gõ cũng là bằng chứng đúng cửa.
+    local consumed = (not pp.Parent) or (not pp.Enabled)
+    if gained or consumed then
+        doorFails[pp] = nil
+        doorSig[key] = (doorSig[key] or 0) + 1
+        if doorSig[key] <= 2 or doorSig[key] % 10 == 0 then saveItems() end
+    elseif before and after then
+        sigFail[key] = (sigFail[key] or 0) + 1     -- chỉ để loại prompt "gõ rất nhiều lần mà không bao giờ có gì"
+    end
+    if gained then
+        log(string.format("gõ cửa #%d: +%d kẹo (%d/%d) | %s", doorKnocks, after - before, after, CFG.CandyMax, name))
+    elseif before and after then
+        if CFG.Door.NoGainExtra > 0 then doorVisited[pp] = os.clock() + CFG.Door.NoGainExtra end
+        log(string.format("gõ cửa #%d: TRICK, không có kẹo (%d) | %s", doorKnocks, after, name))
     else
         log(string.format("gõ cửa #%d: %s (không đọc được kẹo để xác nhận)", doorKnocks, name))
     end
@@ -1526,6 +1532,7 @@ local function buildGui()
     sg.Name = "CS_" .. tostring(math.random(1000, 9999))
     sg.ResetOnSpawn = false
     sg.DisplayOrder = 999
+    pcall(function() sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling end)   -- nếu là Global thì nền bảng chọn đồ che mất nút bên trong
     local okP = pcall(function() sg.Parent = guiParent() end)
     if not okP or not sg.Parent then sg.Parent = lp:WaitForChild("PlayerGui") end
     ui.gui = sg
@@ -1669,7 +1676,7 @@ local function buildGui()
 
     local pTitle = Instance.new("TextLabel")
     pTitle.Position = UDim2.fromOffset(6, 4)
-    pTitle.Size = UDim2.new(1, -12, 0, 16)
+    pTitle.Size = UDim2.new(1, -48, 0, 16)
     pTitle.BackgroundTransparency = 1
     pTitle.Text = "Chọn đồ mua ở witch"
     pTitle.TextXAlignment = Enum.TextXAlignment.Left
@@ -1691,9 +1698,25 @@ local function buildGui()
     pHint.TextColor3 = Color3.fromRGB(170, 170, 190)
     pHint.Parent = pop
 
+    local pClose = Instance.new("TextButton")      -- nút X luôn nằm góc trên phải, không phụ thuộc chiều cao màn hình
+    pClose.Position = UDim2.new(1, -38, 0, 2)
+    pClose.Size = UDim2.fromOffset(32, 24)
+    pClose.Text = "X"
+    pClose.Font = Enum.Font.GothamBold
+    pClose.TextSize = 14
+    pClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+    pClose.BackgroundColor3 = Color3.fromRGB(170, 60, 60)
+    pClose.BorderSizePixel = 0
+    pClose.Parent = pop
+    corner(pClose, 6)
+    pClose.Activated:Connect(function()
+        pop.Visible = false
+        saveItems()
+    end)
+
     local scroll = Instance.new("ScrollingFrame")
     scroll.Position = UDim2.fromOffset(6, 56)
-    scroll.Size = UDim2.new(1, -12, 0, 190)
+    scroll.Size = UDim2.new(1, -12, 1, -100)      -- chiếm phần còn lại giữa phần chữ và hàng nút dưới
     scroll.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
     scroll.BorderSizePixel = 0
     scroll.ScrollBarThickness = 6
@@ -1738,7 +1761,7 @@ local function buildGui()
 
     local function pBtn(text, x, w, cb)
         local b = Instance.new("TextButton")
-        b.Position = UDim2.fromOffset(x, 252)
+        b.Position = UDim2.new(0, x, 1, -38)
         b.Size = UDim2.fromOffset(w, 32)
         b.Text = text
         b.Font = Enum.Font.GothamMedium
@@ -1765,8 +1788,21 @@ local function buildGui()
         end
         log(n == 0 and "chưa chọn món nào: mỗi món sẽ mua 1 lần" or ("đã chọn " .. n .. " món: " .. table.concat(names, ", ")))
     end)
+    for _, d in ipairs(pop:GetDescendants()) do
+        if d:IsA("GuiObject") then d.ZIndex = 11 end     -- luôn nằm trên nền của bảng
+    end
     ui.openPicker = function()
-        pop.Position = main.Position
+        if pop.Visible then          -- bấm "Chọn đồ" lần nữa = đóng
+            pop.Visible = false
+            saveItems()
+            return
+        end
+        local vp = sg.AbsoluteSize
+        local h = math.clamp(296, 170, math.max(170, vp.Y - 8))
+        pop.Size = UDim2.fromOffset(W, h)
+        local x = math.clamp(main.Position.X.Offset, 0, math.max(0, vp.X - W))
+        local y = math.clamp(main.Position.Y.Offset, 0, math.max(0, vp.Y - h))
+        pop.Position = UDim2.fromOffset(x, y)
         pop.Visible = true
         refreshPicker()
     end
