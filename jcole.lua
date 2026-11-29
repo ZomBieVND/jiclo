@@ -72,7 +72,7 @@ if genv.GPO_CS_Unload then pcall(genv.GPO_CS_Unload) end
 local lp = Players.LocalPlayer
 local conns = {}
 local ui = {}
-local state = { enabled = false, recording = false, busy = false }
+local state = { enabled = false, recording = false, busy = false, testing = false }
 local items = {}            -- các lệnh mua đã lưu
 local captured = {}         -- các lệnh remote vừa bắt được khi đang ghi
 local rate = {}             -- chống spam: remote -> danh sách thời điểm
@@ -384,7 +384,7 @@ local function humanoid()
 end
 
 local function canWalk()
-    return state.enabled and hrp() ~= nil
+    return (state.enabled or state.testing) and hrp() ~= nil
 end
 
 local function stopMoving()
@@ -711,6 +711,51 @@ local function copyLog()
     end
 end
 
+-- Thử đi bộ tới witch rồi về chỗ cũ, không mua gì và không bấm prompt. Bấm lại lần nữa để hủy.
+local function testWalk()
+    if state.testing then
+        state.testing = false
+        log("thử đi: đã hủy")
+        if ui.refresh then ui.refresh() end
+        return
+    end
+    if state.busy then return log("thử đi: đang bận (auto đang chạy vòng mua)") end
+    local witch = findWitch()
+    if not witch then return log("thử đi: không tìm thấy witch; đặt CFG.WitchPath") end
+    local h0 = hrp()
+    if not h0 then return log("thử đi: nhân vật chưa sẵn sàng") end
+    local origin = h0.CFrame
+    state.testing = true
+    state.busy = true
+    if ui.refresh then ui.refresh() end
+    task.spawn(function()
+        local t0 = os.clock()
+        local ok, res = pcall(function()
+            log("thử đi: bắt đầu đi bộ tới", witch.Name)
+            if not moveTo(witch:GetPivot(), CFG.WalkStopDistance, witch) then return false end
+            local h = hrp()
+            local d = h and (h.Position - witch:GetPivot().Position).Magnitude or -1
+            log(string.format("thử đi: TỚI NƠI sau %.1fs, cách witch %.1f studs (WalkStopDistance = %s)",
+                os.clock() - t0, d, tostring(CFG.WalkStopDistance)))
+            if CFG.ReturnAfterBuy and state.testing then
+                local t1 = os.clock()
+                if moveTo(origin, 4) then
+                    log(string.format("thử đi: đã về chỗ cũ sau %.1fs", os.clock() - t1))
+                end
+            end
+            return true
+        end)
+        if not ok then
+            log("thử đi: lỗi", res)
+        elseif res == false then
+            log("thử đi: KHÔNG tới được hoặc bị hủy (xem dòng log phía trên)")
+        end
+        state.testing = false
+        state.busy = false
+        if ui.refresh then ui.refresh() end
+    end)
+end
+
 local function selfTest()
     local en = identifyexecutor and select(1, identifyexecutor())
     log("executor:", en or "không rõ")
@@ -768,7 +813,7 @@ local function buildGui()
         c.Parent = o
     end
 
-    local fullH = 28 + LOGH + 3 * ROWH + 14
+    local fullH = 28 + LOGH + 4 * ROWH + 14
     local main = Instance.new("Frame")
     main.Size = UDim2.fromOffset(W, fullH)
     main.Position = UDim2.new(0, 8, 0, 60)
@@ -881,6 +926,7 @@ local function buildGui()
     mkBtn("Xóa DS", 0, 2, clearAll)
     mkBtn("Protection", 1, 2, printProtectionStatus)
     mkBtn("Gỡ", 2, 2, function() genv.GPO_CS_Unload() end)
+    local btnTest = mkBtn("Thử đi witch", 0, 3, testWalk)
 
     local ON, OFF = Color3.fromRGB(40, 130, 70), Color3.fromRGB(52, 52, 64)
     ui.refresh = function()
@@ -888,6 +934,8 @@ local function buildGui()
         btnAuto.BackgroundColor3 = state.enabled and ON or OFF
         btnRec.Text = state.recording and "Ghi: BẬT" or "Ghi: TẮT"
         btnRec.BackgroundColor3 = state.recording and Color3.fromRGB(170, 60, 60) or OFF
+        btnTest.Text = state.testing and "Dừng thử" or "Thử đi witch"
+        btnTest.BackgroundColor3 = state.testing and Color3.fromRGB(170, 120, 40) or OFF
     end
     ui.refresh()
 end
@@ -913,6 +961,7 @@ genv.GPO_CS_Unload = function()
     alive = false
     state.enabled = false
     state.recording = false
+    state.testing = false
     genv.GPO_CS_OnRemote = nil
     genv.GPO_CS_Guard = nil
     for _, c in ipairs(conns) do c:Disconnect() end
