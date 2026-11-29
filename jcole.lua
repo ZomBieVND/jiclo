@@ -13,6 +13,12 @@
 --   4. (Mới) Bấm "Dò cửa" gần một nhà xem script nhận ra prompt gõ cửa chưa, rồi bấm "Gõ cửa" (F9).
 --      Khi Auto + Gõ cửa cùng BẬT: kẹo chưa đầy thì đi gõ cửa nhà gần nhất, đầy thì đến witch mua rồi quay lại gõ tiếp.
 --   Cần gửi log cho mình: bấm "Copy log" rồi dán vào chat.
+--
+-- Bản sửa đi bộ + dò cửa:
+--   * Đi bộ bám theo đường, tự bỏ qua waypoint đã tới/đã vượt qua; bị quái đánh/knockback/choáng thì đứng chờ hết choáng
+--     rồi tính lại đường từ chỗ mới, không còn chạy vòng vòng hay bỏ cửa oan.
+--   * Điểm đứng quanh cửa/witch phải có mặt đất và nhìn thấy đích (không sau tường), chọn theo đường đi ngắn nhất.
+--   * Cửa được chấm điểm, chọn theo đường đi thật, tự học loại prompt đúng; "Dò cửa" hiện điểm và lý do từng prompt.
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -27,14 +33,18 @@ local CFG = {
     ConfirmDelay = 0.4,             -- chờ kẹo cập nhật sau mỗi lần mua (chưa tinh chỉnh)
     StrikeMinCandy = 250,           -- chỉ tính "mua không trừ kẹo" khi kẹo >= số này (chưa tinh chỉnh)
     -- Di chuyển: đi bộ bằng PathfindingService + Humanoid:MoveTo (tốc độ do WalkSpeed của game quyết định)
-    WalkStopDistance = 6,           -- dừng khi cách witch bấy nhiêu studs (chưa tinh chỉnh; nên nhỏ hơn MaxActivationDistance của prompt)
-    WalkApproachRadius = 5,         -- nếu không có đường tới đúng chỗ witch, thử 8 điểm quanh witch ở bán kính này
-    WalkWaypointTimeout = 4,        -- giây tối đa cho mỗi waypoint trước khi coi là kẹt (chưa tinh chỉnh)
-    WalkMaxRetries = 5,             -- số lần tính lại đường cho mỗi điểm đích
+    WalkStopDistance = 6,           -- dừng khi cách witch/cửa bấy nhiêu studs (chưa tinh chỉnh; nên nhỏ hơn MaxActivationDistance của prompt)
+    WalkApproachRadius = 5,         -- bán kính tối đa của các điểm đứng thử quanh đích (tự thu nhỏ theo WalkStopDistance)
+    WalkApproachTries = 4,          -- số điểm đứng gần nhất được tính đường thật để chọn đường ngắn nhất
+    WalkMaxRetries = 5,             -- số lần tính lại đường LIÊN TIẾP mà không tiến gần đích hơn thì bỏ điểm đó (bị choáng không tính)
     WalkTotalTimeout = 90,          -- giây tối đa cho cả chặng đi
     WalkAgent = { AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, AgentCanClimb = true,
-                  WaypointSpacing = 12 },  -- chung chung, chưa chỉnh theo nhân vật GPO; spacing lớn = ít waypoint, đi mượt hơn
+                  WaypointSpacing = 8 },   -- chung chung, chưa chỉnh theo nhân vật GPO
     WalkReachRadius = 3,            -- coi là đã tới waypoint khi cách bấy nhiêu studs (theo mặt phẳng) rồi đi tiếp ngay, không dừng
+    WalkDeviation = 9,              -- lệch khỏi đường quá bấy nhiêu studs (bị đẩy/knockback) thì tính lại đường
+    WalkStuckTime = 1.6,            -- giây không tiến thêm được tới waypoint thì nhảy thử rồi tính lại đường (không tính lúc vừa bị đánh)
+    WalkStunWaitMax = 6,            -- giây tối đa đứng chờ hết choáng/ragdoll/WalkSpeed=0 (quá thì bỏ qua kiểm tra 30s, tránh kẹt vĩnh viễn)
+    StunFlags = { "Stunned", "Stun", "Ragdoll", "Ragdolled", "KnockedDown" },  -- Attribute/BoolValue trên nhân vật báo đang choáng (nếu game có)
     WalkSpeedOverride = nil,        -- nil = giữ WalkSpeed của game. Đặt số (vd 24) để tạm đổi WalkSpeed lúc đi rồi khôi phục;
                                     -- game có thể ghi đè lại hoặc kiểm tra tốc độ, chưa kiểm chứng trong GPO
                                     -- (thanh kéo trong menu cũng đổi giá trị này và được lưu vào file)
@@ -65,15 +75,28 @@ local CFG = {
     },
     Skip = {},                      -- ví dụ { ["Lantern"] = true }
 
+    -- Chọn đồ mua ở witch (chỉnh bằng nút "Chọn đồ" trên màn hình, được lưu vào file)
+    Selected = { ["Rare Fruit Chest"] = true },   -- mặc định chỉ mua Rare Fruit Chest; rỗng = mua mỗi món 1 lần theo thứ tự ưu tiên
+    BuyMax = true,                  -- true: món đã chọn được mua lặp lại tới khi hết kẹo (vd giá 250, có 500 => mua 2)
+    Prices = { ["Rare Fruit Chest"] = 250 },   -- (tùy chọn) giá biết trước, vd { ["Ghost Face Costume"] = 250 }; nếu không script tự học giá
+                                    -- từ lần mua đầu tiên (kẹo trước - kẹo sau)
+    MaxBuyPerItem = 30,             -- chặn an toàn: tối đa số lần mua một món trong một lượt
+
     -- Gõ cửa xin kẹo. Script tìm ProximityPrompt có chữ khớp Keywords (ActionText/ObjectText/tên cha).
     -- Chưa biết prompt gõ cửa trong GPO tên gì: bấm "Dò cửa" xem log, rồi chỉnh Keywords/Filter.
     Door = {
-        Keywords = { "knock", "trick", "treat", "candy" },
-        Exclude = { "witch", "shop" },   -- bỏ qua prompt có các chữ này
-        Filter = nil,                    -- function(prompt) return true/false end; nếu đặt thì dùng thay Keywords/Exclude
+        Keywords = { "knock", "trick", "treat" },        -- chữ mạnh: ActionText/ObjectText/tên prompt/tên cha
+        WeakKeywords = { "candy", "halloween", "door", "house" },   -- chữ yếu: chỉ cộng ít điểm
+        Exclude = { "witch", "shop", "buy", "sell", "chest", "quest", "trade", "bank",
+                    "pickup", "pick up", "collect", "craft" },    -- bỏ qua prompt có các chữ này (prompt + 3 cấp cha)
+        MinScore = 4,                    -- điểm tối thiểu để coi là cửa (xem điểm bằng nút "Dò cửa")
+        ExploreScore = 2, ExploreGroup = 4,   -- nếu không prompt nào đủ MinScore: thử prompt có >= ExploreScore điểm và >= ExploreGroup prompt giống hệt
+        Filter = nil,                    -- function(prompt) return true/false end; nếu đặt thì dùng thay cho chấm điểm
+        PlanTop = 3,                     -- so đường đi thật của bấy nhiêu cửa gần nhất rồi chọn cửa dễ tới nhất
         Revisit = 120,                   -- giây trước khi gõ lại cùng một cửa (chưa biết thời gian hồi của game)
         NoGainExtra = 300,               -- gõ mà kẹo không tăng: chờ thêm bấy nhiêu giây trước khi thử lại cửa đó
         AfterKnock = 1.2,                -- chờ sau mỗi lần gõ (có jitter) để kẹo cập nhật
+        ConfirmExtra = 1.5,              -- nếu kẹo chưa tăng: chờ thêm tối đa bấy nhiêu giây trước khi kết luận "không tăng"
         RescanEvery = 30,                -- giây giữa hai lần quét lại workspace tìm cửa
         MaxDistance = nil,               -- nil = không giới hạn; đặt số (studs) để chỉ gõ cửa trong bán kính này
     },
@@ -96,10 +119,12 @@ local conns = {}
 local ui = {}
 local state = { enabled = false, recording = false, busy = false, testing = false, doors = false }
 local items = {}            -- các lệnh mua đã lưu
+local learnedCost, noDeduct = {}, {}   -- giá học được (tên món -> kẹo) và số lần mua không trừ kẹo
 local captured = {}         -- các lệnh remote vừa bắt được khi đang ghi
 local rate = {}             -- chống spam: remote -> danh sách thời điểm
 local spamBlocked = {}
 local inOwnCall = false     -- true khi chính script đang gọi remote (để hook bỏ qua)
+local doorSig, sigFail = {}, {}   -- chữ ký prompt cửa -> số lần gõ kẹo tăng / không tăng (tự học, lưu vào file)
 
 -- ===== Log (in ra console và bảng trên màn hình) =====
 local logLines = {}
@@ -185,7 +210,11 @@ end
 
 local function saveItems()
     if not writefile then return log("executor không có writefile: danh sách chỉ giữ trong phiên này") end
-    local ok, err = pcall(writefile, CFG.SaveFile, HttpService:JSONEncode({ items = items, speed = CFG.WalkSpeedOverride or 0 }))
+    local ok, err = pcall(writefile, CFG.SaveFile, HttpService:JSONEncode({
+        items = items, speed = CFG.WalkSpeedOverride or 0,
+        selected = (function() local l = {}; for n in pairs(CFG.Selected) do l[#l + 1] = n end; return l end)(),
+        costs = learnedCost, buyMax = CFG.BuyMax, doors = doorSig,
+    }))
     if not ok then log("lưu file lỗi:", err) end
 end
 
@@ -195,6 +224,21 @@ local function loadItems()
     if ok and type(data) == "table" and type(data.items) == "table" then
         items = data.items
         log("đã nạp", #items, "món từ file")
+        if type(data.selected) == "table" and #data.selected > 0 then
+            CFG.Selected = {}
+            for _, n in ipairs(data.selected) do CFG.Selected[n] = true end
+        end
+        if type(data.costs) == "table" then
+            for n, c in pairs(data.costs) do
+                if type(n) == "string" and type(c) == "number" and c > 0 then learnedCost[n] = c end
+            end
+        end
+        if type(data.buyMax) == "boolean" then CFG.BuyMax = data.buyMax end
+        if type(data.doors) == "table" then
+            for k, n in pairs(data.doors) do
+                if type(k) == "string" and type(n) == "number" then doorSig[k] = n end
+            end
+        end
         if type(data.speed) == "number" then
             if data.speed > 0 and data.speed <= 200 then
                 CFG.WalkSpeedOverride = data.speed
@@ -396,17 +440,7 @@ local function hrp()
     if h and hum and hum.Health > 0 then return h end
 end
 
-local function groundAt(pos, ignore)
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    local ex = {}
-    if lp.Character then ex[#ex + 1] = lp.Character end
-    if ignore then ex[#ex + 1] = ignore end
-    params.FilterDescendantsInstances = ex
-    local r = workspace:Raycast(pos + Vector3.new(0, 8, 0), Vector3.new(0, -40, 0), params)
-    return r and r.Position or pos
-end
-
+-- ===== Đi bộ (pathfinding + bám đường + chịu được bị quái đánh) =====
 local function humanoid()
     local c = lp.Character
     return c and c:FindFirstChildOfClass("Humanoid")
@@ -421,93 +455,330 @@ local function stopMoving()
     if hum and h then hum:MoveTo(h.Position) end
 end
 
--- Đi tới một waypoint; true nếu tới nơi, false nếu hết giờ, kẹt hoặc bị tắt auto.
--- Không chờ MoveToFinished (gây dừng-chạy ở mỗi waypoint): coi là tới khi cách <= WalkReachRadius rồi đi tiếp.
-local function stepTo(hum, pos, timeout)
-    hum:MoveTo(pos)
-    local t0 = os.clock()
-    while canWalk() and os.clock() - t0 < timeout do
-        local h = hrp()
-        if not h then return false end
-        local dx, dz = h.Position.X - pos.X, h.Position.Z - pos.Z
-        if math.sqrt(dx * dx + dz * dz) <= CFG.WalkReachRadius and math.abs(h.Position.Y - pos.Y) < 8 then
-            return true
+local lastHurt = -1e9           -- lần gần nhất bị mất máu (bị quái đánh)
+local stunIgnoreUntil = 0       -- chờ choáng quá lâu thì bỏ qua kiểm tra choáng tới mốc này
+local activeSpeed = nil         -- WalkSpeed đang ép trong lúc đi (nil = không ép)
+local lastSpeedApply = 0
+
+local function hookCharacter(char)
+    local hum = char:WaitForChild("Humanoid", 10)
+    if not hum then return end
+    local last = hum.Health
+    conns[#conns + 1] = hum.HealthChanged:Connect(function(hp)
+        if hp < last - 0.01 then lastHurt = os.clock() end
+        last = hp
+    end)
+end
+if lp.Character then task.spawn(hookCharacter, lp.Character) end
+conns[#conns + 1] = lp.CharacterAdded:Connect(function(c) task.spawn(hookCharacter, c) end)
+
+local STUN_STATES = {}
+for _, n in ipairs({ "Ragdoll", "FallingDown", "PlatformStanding", "Physics" }) do
+    local ok, st = pcall(function() return Enum.HumanoidStateType[n] end)
+    if ok and st then STUN_STATES[st] = true end
+end
+
+-- Cờ choáng do game đặt trên nhân vật (Attribute hoặc BoolValue/NumberValue); không đoán theo tên Instance thường
+local function hasStunFlag(char)
+    for _, n in ipairs(CFG.StunFlags) do
+        if char:GetAttribute(n) == true then return true end
+        local v = char:FindFirstChild(n)
+        if v and v:IsA("ValueBase") then
+            local ok, val = pcall(function() return v.Value end)
+            if ok and (val == true or (type(val) == "number" and val > 0)) then return true end
         end
-        task.wait(0.03)
     end
     return false
 end
 
--- Đi bộ theo đường tới goal; thành công khi cách finishPos <= stopDist.
--- Trả về "arrived" | "nopath" | "stuck" | "timeout" | "aborted"
-local function walkPathTo(goal, finishPos, stopDist, deadline)
-    local retries = 0
+-- true nếu nhân vật đang không đi được (chết, choáng, ragdoll, ngồi, WalkSpeed = 0)
+local function isImmobile(hum)
+    if hum.Health <= 0 then return true end
+    if os.clock() < stunIgnoreUntil then return false end
+    if hum.PlatformStand or hum.Sit or hum.WalkSpeed < 1 then return true end
+    if STUN_STATES[hum:GetState()] then return true end
+    local c = lp.Character
+    return c ~= nil and hasStunFlag(c)
+end
+
+-- Đứng yên chờ hết choáng/knockback. Trả về true nếu đã đi lại được, false nếu hết giờ hoặc bị tắt
+local function waitMobile()
+    stopMoving()
+    local t0 = os.clock()
+    while canWalk() do
+        local hum = humanoid()
+        if not hum then return false end
+        if not isImmobile(hum) then
+            task.wait(0.15)     -- chờ knockback dứt hẳn rồi mới đi tiếp
+            return true
+        end
+        if os.clock() - t0 > CFG.WalkStunWaitMax then
+            stunIgnoreUntil = os.clock() + 30
+            log(string.format("chờ hết choáng quá %ds: bỏ qua kiểm tra choáng trong 30s", CFG.WalkStunWaitMax))
+            return false
+        end
+        task.wait(0.1)
+    end
+    return false
+end
+
+-- Giữ WalkSpeed theo thanh kéo nếu game đặt lại (không đụng vào lúc bị choáng WalkSpeed = 0)
+local function keepSpeed(hum)
+    if activeSpeed and hum.WalkSpeed >= 1 and hum.WalkSpeed ~= activeSpeed and os.clock() - lastSpeedApply > 1 then
+        lastSpeedApply = os.clock()
+        hum.WalkSpeed = activeSpeed
+    end
+end
+
+local function rayParams(ignore)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ex = {}
+    if lp.Character then ex[#ex + 1] = lp.Character end
+    if ignore then ex[#ex + 1] = ignore end
+    params.FilterDescendantsInstances = ex
+    return params
+end
+
+-- Mặt đất ngay dưới base (dò từ độ cao của đích); nil nếu không có đất hoặc là nước
+local function groundNear(base, refY, ignore)
+    local r = workspace:Raycast(Vector3.new(base.X, refY + 3, base.Z), Vector3.new(0, -14, 0), rayParams(ignore))
+    if not r or r.Material == Enum.Material.Water then return nil end
+    return r.Position
+end
+
+-- Từ vị trí `from` nhìn thẳng tới `to` không bị tường chắn (đụng chính cửa/đích thì vẫn tính là thấy)
+local function hasLOS(from, to, ignore)
+    local o = from + Vector3.new(0, 2.5, 0)
+    local r = workspace:Raycast(o, to - o, rayParams(ignore))
+    return r == nil or (r.Position - to).Magnitude <= 3
+end
+
+local function flatDist(a, b)
+    local dx, dz = a.X - b.X, a.Z - b.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+-- Khoảng cách (mặt phẳng XZ) từ p tới đoạn a-b, và tham số t chiếu lên đoạn (t >= 1: đã vượt qua b)
+local function segInfo(p, a, b)
+    local abx, abz = b.X - a.X, b.Z - a.Z
+    local len2 = abx * abx + abz * abz
+    if len2 < 1e-4 then return flatDist(p, a), 0 end
+    local t = ((p.X - a.X) * abx + (p.Z - a.Z) * abz) / len2
+    local tc = math.clamp(t, 0, 1)
+    local dx, dz = p.X - (a.X + abx * tc), p.Z - (a.Z + abz * tc)
+    return math.sqrt(dx * dx + dz * dz), t
+end
+
+local function makePath(from, goal)
+    for attempt = 1, 2 do
+        local path = PathfindingService:CreatePath(CFG.WalkAgent)
+        local ok = pcall(function() path:ComputeAsync(from, goal) end)
+        if ok then
+            if path.Status == Enum.PathStatus.Success then return path end
+            return nil          -- NoPath: tính lại cũng vậy
+        end
+        if attempt == 1 then task.wait(0.1) end
+    end
+    return nil
+end
+
+local function pathLength(path)
+    local wps = path:GetWaypoints()
+    local len = 0
+    for i = 2, #wps do len = len + (wps[i].Position - wps[i - 1].Position).Magnitude end
+    return len
+end
+
+-- Bám theo danh sách waypoint. Trả về:
+--   "arrived"  tới đích (theo hàm arrived)    "done"     hết đường mà chưa tới đích
+--   "deviated" bị đẩy lệch khỏi đường          "stuck"    không tiến thêm được
+--   "stunned"  vừa chờ hết choáng/knockback    "aborted"  chết hoặc bị tắt   "timeout" hết giờ
+-- Khác bản cũ: không chờ cố định mỗi waypoint. Tự bỏ qua waypoint đã tới/đã vượt qua, nên bị đẩy đi vẫn đi tiếp đúng hướng.
+local function followWaypoints(wps, arrived, deadline)
+    local n = #wps
+    if n == 0 then return "done" end
+    local i = n >= 2 and 2 or 1
+    local curIdx, best, bestT, hopT = 0, math.huge, os.clock(), 0
+    local lastCmd, lastCmdIdx = 0, 0
+    while os.clock() < deadline do
+        if not canWalk() then return "aborted" end
+        local hum, h = humanoid(), hrp()
+        if not (hum and h) then return "aborted" end
+        local pos = h.Position
+        if arrived(pos) then return "arrived" end
+
+        if isImmobile(hum) then
+            waitMobile()
+            if not canWalk() then return "aborted" end
+            return "stunned"            -- vị trí đã đổi: tính lại đường từ chỗ mới
+        end
+        keepSpeed(hum)
+
+        -- bỏ qua waypoint đã tới hoặc đã đi quá
+        while i <= n do
+            local wp = wps[i].Position
+            local radius = (i == n) and math.min(CFG.WalkReachRadius, 1.5) or CFG.WalkReachRadius
+            local reached = flatDist(pos, wp) <= radius and math.abs(pos.Y - wp.Y) < 8
+            if not reached and i > 1 and i < n then
+                local d, t = segInfo(pos, wps[i - 1].Position, wp)
+                if t >= 1 and d <= CFG.WalkDeviation * 0.6 then reached = true end
+            end
+            if not reached then break end
+            i = i + 1
+        end
+        if i > n then return "done" end
+
+        local wp = wps[i]
+        if i ~= curIdx then
+            curIdx, best, bestT = i, math.huge, os.clock()
+            if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+        end
+        if i > 1 and segInfo(pos, wps[i - 1].Position, wp.Position) > CFG.WalkDeviation then
+            return "deviated"
+        end
+
+        -- phát hiện kẹt: không tiến gần waypoint thêm >= 0.5 stud trong WalkStuckTime giây (không tính lúc vừa bị đánh)
+        local now = os.clock()
+        local d = flatDist(pos, wp.Position)
+        if now - lastHurt < 1.0 then
+            best, bestT = d, now
+        elseif d < best - 0.5 then
+            best, bestT = d, now
+        end
+        local idle = now - bestT
+        if idle > CFG.WalkStuckTime * 0.5 and now - hopT > 1 then
+            hopT = now
+            hum.Jump = true
+        end
+        if idle > CFG.WalkStuckTime then return "stuck" end
+
+        if now - lastCmd > 0.2 or lastCmdIdx ~= i then
+            hum:MoveTo(wp.Position)
+            lastCmd, lastCmdIdx = now, i
+        end
+        task.wait(0.04)
+    end
+    return "timeout"
+end
+
+-- Đi tới goal bằng pathfinding, tính lại đường khi bị lệch/kẹt. Trả về "arrived" | "nopath" | "unreached" | "stuck" | "timeout" | "aborted"
+-- Bị choáng/knockback không tính là thất bại; chỉ tính khi tính lại nhiều lần liên tiếp mà không tiến gần goal hơn.
+local function walkGoal(goal, arrived, deadline, firstPath)
+    local path = firstPath
+    local fails, bestD = 0, math.huge
     while canWalk() and os.clock() < deadline do
         local h = hrp()
-        if (h.Position - finishPos).Magnitude <= stopDist then return "arrived" end
-        local path = PathfindingService:CreatePath(CFG.WalkAgent)
-        local okc = pcall(function() path:ComputeAsync(h.Position, goal) end)
-        if not okc or path.Status ~= Enum.PathStatus.Success then return "nopath" end
-        for _, wp in ipairs(path:GetWaypoints()) do
-            local hum = humanoid()
-            if not canWalk() or not hum then return "aborted" end
-            if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-            if not stepTo(hum, wp.Position, CFG.WalkWaypointTimeout) then break end
-            local hh = hrp()
-            if hh and (hh.Position - finishPos).Magnitude <= stopDist then return "arrived" end
+        if not h then return "aborted" end
+        if arrived(h.Position) then return "arrived" end
+        if not path then path = makePath(h.Position, goal) end
+        if not path then return "nopath" end
+        local res = followWaypoints(path:GetWaypoints(), arrived, deadline)
+        path = nil
+        if res == "arrived" or res == "aborted" or res == "timeout" then return res end
+        if res == "done" then return "unreached" end    -- hết đường mà chưa tới: điểm này không chạm tới được, thử điểm khác
+        local h2 = hrp()
+        if not h2 then return "aborted" end
+        if res ~= "stunned" then
+            local d = (h2.Position - goal).Magnitude
+            if d < bestD - 3 then bestD, fails = d, 0 else fails = fails + 1 end
+            if fails > CFG.WalkMaxRetries then return "stuck" end
         end
-        retries = retries + 1
-        if retries > CFG.WalkMaxRetries then return "stuck" end
+        task.wait(0.05)
     end
     return canWalk() and "timeout" or "aborted"
 end
 
+-- Các điểm đứng quanh đích: có mặt đất, không phải nước, nhìn thấy đích (nếu needLos); gần người chơi nhất xếp trước.
+local function approachGoals(finish, ignore, stopDist, needLos)
+    local out, h = {}, hrp()
+    if not h then return out end
+    local r1 = math.clamp(stopDist - 1.5, 2, CFG.WalkApproachRadius)
+    local radii = { r1, math.max(1.5, r1 * 0.6) }
+    for _, r in ipairs(radii) do
+        for k = 0, 11 do
+            local a = k * math.pi / 6
+            local g = groundNear(finish + Vector3.new(math.cos(a), 0, math.sin(a)) * r, finish.Y, ignore)
+            if g and math.abs(g.Y - finish.Y) <= 8 and (not needLos or hasLOS(g, finish, ignore)) then
+                out[#out + 1] = g
+            end
+        end
+    end
+    table.sort(out, function(a, b) return (a - h.Position).Magnitude < (b - h.Position).Magnitude end)
+    return out
+end
+
 -- target: CFrame đích. stopDist: dừng khi cách target.Position bấy nhiêu studs.
--- ignore: (tùy chọn) Instance của witch; nếu có và không có đường tới đúng chỗ đó thì thử các điểm quanh nó.
-local function moveToInner(target, stopDist, ignore)
-    if not hrp() then return false end
+-- ignore: (tùy chọn) Instance của đích (witch / part của cửa): có thì chọn điểm đứng quanh nó theo đường đi ngắn nhất.
+-- needLos: true thì chỉ coi là tới khi nhìn thấy đích (prompt cần RequiresLineOfSight).
+-- Trả về true, hoặc false + lý do
+local function moveToInner(target, stopDist, ignore, needLos)
+    if not hrp() then return false, "aborted" end
     local finish = target.Position
     if finish ~= finish or finish.Magnitude > 1e6 then
         log("vị trí đích không hợp lệ")
-        return false
+        return false, "badtarget"
     end
     markAction("move")
-    local candidates = { finish }
-    if ignore then
-        for k = 0, 7 do
-            local a = k * math.pi / 4
-            candidates[#candidates + 1] = groundAt(
-                finish + Vector3.new(math.cos(a), 0, math.sin(a)) * CFG.WalkApproachRadius, ignore)
-        end
+    local function arrived(pos)
+        if (pos - finish).Magnitude > stopDist then return false end
+        if needLos and ignore then return hasLOS(pos, finish, ignore) end
+        return true
     end
     local deadline = os.clock() + CFG.WalkTotalTimeout
+    local plans = {}
+    if ignore then
+        local goals = approachGoals(finish, ignore, stopDist, needLos)
+        local h = hrp()
+        for i = 1, math.min(#goals, CFG.WalkApproachTries) do
+            local p = h and makePath(h.Position, goals[i])
+            if p then plans[#plans + 1] = { goal = goals[i], path = p, len = pathLength(p) } end
+        end
+        table.sort(plans, function(a, b) return a.len < b.len end)
+    end
+    plans[#plans + 1] = { goal = finish }       -- cuối cùng: thử đi thẳng tới chính đích
     local last = "nopath"
-    for _, goal in ipairs(candidates) do
-        last = walkPathTo(goal, finish, stopDist, deadline)
+    for _, pl in ipairs(plans) do
+        last = walkGoal(pl.goal, arrived, deadline, pl.path)
         if last == "arrived" then return true end
         if last == "aborted" or last == "timeout" then break end
     end
     stopMoving()
     log("không đi bộ tới được đích:", last)
-    return false
+    return false, last
 end
 
-local function moveTo(target, stopDist, ignore)
-    local hum = humanoid()
-    local oldWS
-    local ov = CFG.WalkSpeedOverride
-    if type(ov) == "number" and ov > 0 and ov <= 200 and hum then
-        oldWS = hum.WalkSpeed
-        hum.WalkSpeed = ov
+-- Độ dài đường đi thật tới một đích (nil = không có đường); dùng để chọn cửa dễ tới nhất
+local function routeLength(finish, ignore, stopDist, needLos)
+    local h = hrp()
+    if not h then return nil end
+    local goals = approachGoals(finish, ignore, stopDist, needLos)
+    for i = 1, math.min(#goals, 2) do
+        local p = makePath(h.Position, goals[i])
+        if p then return pathLength(p) end
     end
-    local ok, res = pcall(moveToInner, target, stopDist, ignore)
+    return nil
+end
+
+local function moveTo(target, stopDist, ignore, needLos)
+    local hum = humanoid()
+    local ov, oldWS
+    local want = CFG.WalkSpeedOverride
+    if type(want) == "number" and want > 0 and want <= 200 and hum then
+        ov, oldWS = want, hum.WalkSpeed
+        if oldWS >= 1 then hum.WalkSpeed = ov end
+    end
+    activeSpeed = ov
+    local ok, res, why = pcall(moveToInner, target, stopDist, ignore, needLos)
+    activeSpeed = nil
     local hh = humanoid()
-    if oldWS and hh then hh.WalkSpeed = oldWS end
+    -- chỉ trả WalkSpeed cũ nếu vẫn là giá trị mình đặt (game có thể đã đổi trong lúc đi: sprint, choáng...)
+    if ov and hh and oldWS and oldWS >= 1 and hh.WalkSpeed == ov then hh.WalkSpeed = oldWS end
     if not ok then
         log("lỗi khi đi bộ:", res)
-        return false
+        return false, "error"
     end
-    return res
+    return res, why
 end
 
 -- ===== Tạo danh sách mua từ một lệnh mẫu =====
@@ -595,7 +866,31 @@ local function buildFromTemplate()
 end
 
 -- ===== Chuỗi mua =====
-local learnedCost, noDeduct = {}, {}
+-- Gửi một lệnh mua. Trả về ok, err
+local function buyOne(it, label)
+    local ok, err
+    markAction("buy")
+    inOwnCall = true
+    if CFG.BuyFunction then
+        ok, err = pcall(CFG.BuyFunction, label)
+    else
+        local remote = resolve(it.remote)
+        if not remote then
+            ok, err = false, "không tìm thấy remote"
+        else
+            local args = {}
+            for j = 1, it.n do args[j] = dec(it.args[j]) end
+            ok, err = pcall(function()
+                if it.method == "InvokeServer" then
+                    return remote:InvokeServer(table.unpack(args, 1, it.n))
+                end
+                remote:FireServer(table.unpack(args, 1, it.n))
+            end)
+        end
+    end
+    inOwnCall = false
+    return ok, err
+end
 
 local function buyAll()
     local witch = findWitch()
@@ -617,75 +912,90 @@ local function buyAll()
         end
     end
 
+    -- Có chọn đồ: chỉ mua các món đã chọn (giữ thứ tự ưu tiên của danh sách)
+    local picked = next(CFG.Selected) ~= nil
+    if picked then
+        local filtered = {}
+        for _, it in ipairs(list) do
+            if it.label and CFG.Selected[it.label] then filtered[#filtered + 1] = it end
+        end
+        if #filtered == 0 then
+            log("đã chọn đồ nhưng không món nào khớp danh sách mua đã lưu (thử Tạo từ mẫu lại)")
+        end
+        list = filtered
+    end
+    local repeatBuy = picked and CFG.BuyMax
+
     for i, it in ipairs(list) do
         if not state.enabled then break end
         local label = it.label or ("#" .. i)
-        local before = readCandy()
-        if (noDeduct[label] or 0) >= 2 then
-            log("bỏ qua", label, "(2 lần mua không trừ kẹo, có thể đã sở hữu)")
-        elseif before and learnedCost[label] and before < learnedCost[label] then
-            log("bỏ qua", label, "(không đủ kẹo; giá học được:", learnedCost[label] .. ")")
-        else
-            local ok, err
-            markAction("buy")
-            inOwnCall = true
-            if CFG.BuyFunction then
-                ok, err = pcall(CFG.BuyFunction, label)
-            else
-                local remote = resolve(it.remote)
-                if not remote then
-                    ok, err = false, "không tìm thấy remote"
-                else
-                    local args = {}
-                    for j = 1, it.n do args[j] = dec(it.args[j]) end
-                    ok, err = pcall(function()
-                        if it.method == "InvokeServer" then
-                            return remote:InvokeServer(table.unpack(args, 1, it.n))
-                        end
-                        remote:FireServer(table.unpack(args, 1, it.n))
-                    end)
-                end
+        local bought = 0
+        while state.enabled do
+            local before = readCandy()
+            local price = learnedCost[label] or CFG.Prices[label]
+            if (noDeduct[label] or 0) >= 2 then
+                if bought == 0 then log("bỏ qua", label, "(2 lần mua không trừ kẹo, có thể đã sở hữu)") end
+                break
+            elseif before and price and before < price then
+                if bought == 0 then log("bỏ qua", label, "(không đủ kẹo; giá:", price .. ")") end
+                break
             end
-            inOwnCall = false
+            local ok, err = buyOne(it, label)
             if not ok then
                 log("lỗi khi mua", label, tostring(err))
-            else
-                jwait(CFG.BuyDelay + CFG.ConfirmDelay)
-                local after = readCandy()
-                if before and after then
-                    local d = before - after
-                    if d > 0 then
-                        learnedCost[label] = d
-                        noDeduct[label] = 0
-                    elseif before >= CFG.StrikeMinCandy then
-                        noDeduct[label] = (noDeduct[label] or 0) + 1
-                    end
+                break
+            end
+            jwait(CFG.BuyDelay + CFG.ConfirmDelay)
+            local after = readCandy()
+            if before and after then
+                local d = before - after
+                if d > 0 then
+                    learnedCost[label] = d
+                    noDeduct[label] = 0
+                    bought = bought + 1
                     log("mua", label, "-> kẹo", before, "=>", after)
                 else
-                    log("mua", label, "(không đọc được kẹo để xác nhận)")
+                    if before >= CFG.StrikeMinCandy then
+                        noDeduct[label] = (noDeduct[label] or 0) + 1
+                    end
+                    log("mua", label, "không trừ kẹo", before, "=>", after)
+                    break
                 end
+            else
+                bought = bought + 1
+                log("mua", label, "(không đọc được kẹo để xác nhận; chỉ mua 1 lần)")
+                break
             end
+            if not repeatBuy or bought >= CFG.MaxBuyPerItem then break end
         end
+        if bought > 1 then log("tổng cộng đã mua", bought, "x", label) end
     end
     if CFG.ReturnAfterBuy and hrp() then moveTo(origin, 4) end
     return true
 end
 
 -- ===== Gõ cửa xin kẹo =====
+-- Nhận diện cửa bằng điểm số (không còn "có chữ candy ở thư mục cha là tính"):
+--   * chữ mạnh (knock/trick/treat) ở ActionText > ObjectText/tên prompt > tên cha gần > cha xa
+--   * chữ yếu (candy/door/house...) chỉ cộng ít; prompt NPC (model có Humanoid) bị trừ điểm
+--   * nhiều prompt giống hệt nhau (một dãy nhà) được cộng điểm
+--   * tự học: prompt nào gõ xong kẹo tăng (>= 2 lần) thì "chữ ký" của nó được tin; khi đã học xong chỉ đi gõ đúng loại đó
+-- Chọn cửa theo ĐƯỜNG ĐI THẬT (pathfinding), bỏ cửa không có đường (tạm bỏ có tăng dần thời gian chờ).
 local doorVisited = {}          -- prompt -> thời điểm gõ gần nhất (có thể là tương lai nếu bị phạt chờ)
-local doorCache, doorCacheAt = {}, -1e9
+local doorBad, doorFails = {}, {}   -- prompt -> hết hạn tạm bỏ / số lần không tới được
+local doorSpots = {}            -- vị trí cửa vừa gõ { pos, t }: tránh gõ lại cửa có nhiều prompt
+local doorCache, doorAll, doorCacheAt = {}, {}, -1e9
+local doorExploring = false     -- true khi chưa prompt nào đủ điểm và đang thử các prompt trùng nhau để tự học
 local doorIdleLogAt = -1e9
 local doorKnocks = 0
 
-local function promptText(pp)
-    local parts = { pp.ActionText, pp.ObjectText, pp.Name }
-    local cur, depth = pp.Parent, 0
-    while cur and cur ~= workspace and depth < 4 do
-        parts[#parts + 1] = cur.Name
-        cur = cur.Parent
-        depth = depth + 1
+local function lowerStr(s) return tostring(s or ""):lower() end
+local function normKey(s) return (lowerStr(s):gsub("[%d%s_%-%.]+", "")) end
+local function firstHit(text, list)
+    for _, k in ipairs(list) do
+        if text:find(k, 1, true) then return k end
     end
-    return table.concat(parts, " "):lower()
+    return nil
 end
 
 -- Trả về vị trí world của prompt và part để loại khỏi raycast
@@ -699,79 +1009,215 @@ local function promptPos(pp)
     if b then return b.Position, b end
 end
 
-local function isDoorPrompt(pp)
-    if CFG.Door.Filter then
-        local ok, r = pcall(CFG.Door.Filter, pp)
-        return ok and r == true
+-- "Chữ ký" của loại prompt (bỏ số/khoảng trắng; ObjectText không dùng vì có thể là tên chủ nhà)
+local function doorKey(pp)
+    local par = pp.Parent
+    local key = normKey(pp.ActionText) .. "|" .. normKey(pp.Name) .. "|" .. (par and par.ClassName or "")
+    if pp.ActionText == "" and par then key = key .. "|" .. normKey(par.Name) end
+    return key
+end
+
+-- Chấm điểm một prompt; trả về điểm và lý do (chuỗi)
+local function evaluatePrompt(pp)
+    local D = CFG.Door
+    if not promptPos(pp) then return -100, "không có part" end
+    local act, obj, nm = lowerStr(pp.ActionText), lowerStr(pp.ObjectText), lowerStr(pp.Name)
+    local anc, hasHum = {}, false
+    local cur, depth = pp.Parent, 0
+    while cur and cur ~= workspace and depth < 4 do
+        anc[#anc + 1] = cur.Name:lower()
+        if cur:IsA("Model") and cur:FindFirstChildOfClass("Humanoid") then hasHum = true end
+        cur = cur.Parent
+        depth = depth + 1
     end
-    local txt = promptText(pp)
-    for _, bad in ipairs(CFG.Door.Exclude) do
-        if txt:find(bad, 1, true) then return false end
+    local near = act .. " " .. obj .. " " .. nm
+    for i = 1, math.min(#anc, 3) do near = near .. " " .. anc[i] end
+    local bad = firstHit(near, D.Exclude)
+    if bad then return -100, "loại:" .. bad end
+
+    local score, why = 0, {}
+    local function add(n, what) score = score + n; why[#why + 1] = what end
+    local k
+    local textStrong = false
+    k = firstHit(act, D.Keywords); if k then add(6, "action:" .. k); textStrong = true end
+    k = firstHit(obj, D.Keywords); if k then add(4, "object:" .. k); textStrong = true end
+    k = firstHit(nm, D.Keywords); if k then add(4, "tên:" .. k) end
+    for i, a in ipairs(anc) do
+        k = firstHit(a, D.Keywords)
+        if k then add(i == 1 and 3 or (i == 2 and 2 or 1), "cha" .. i .. ":" .. k) end
     end
-    for _, kw in ipairs(CFG.Door.Keywords) do
-        if txt:find(kw, 1, true) then return true end
+    k = firstHit(act, D.WeakKeywords); if k then add(2, "action~" .. k) end
+    k = firstHit(obj, D.WeakKeywords); if k then add(2, "object~" .. k) end
+    k = firstHit(nm, D.WeakKeywords); if k then add(1, "tên~" .. k) end
+    for i = 1, math.min(#anc, 2) do
+        k = firstHit(anc[i], D.WeakKeywords)
+        if k then add(1, "cha" .. i .. "~" .. k) end
     end
-    return false
+    if hasHum and not textStrong then add(-3, "NPC") end   -- prompt của NPC/quái mà không có chữ knock/trick/treat ở text
+    return score, table.concat(why, ",")
 end
 
 local function scanDoors(force)
     local now = os.clock()
     if not force and #doorCache > 0 and now - doorCacheAt < CFG.Door.RescanEvery then return doorCache end
-    local out = {}
+    local D = CFG.Door
+    local entries, groups = {}, {}
     for i, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("ProximityPrompt") and not (lp.Character and d:IsDescendantOf(lp.Character)) and isDoorPrompt(d) then
-            out[#out + 1] = d
+        if d:IsA("ProximityPrompt") and not (lp.Character and d:IsDescendantOf(lp.Character)) then
+            local e = { pp = d, key = doorKey(d) }
+            if D.Filter then
+                local ok, r = pcall(D.Filter, d)
+                e.score, e.why = (ok and r == true) and 10 or -100, "Filter"
+            else
+                e.score, e.why = evaluatePrompt(d)
+            end
+            if e.score > 0 then groups[e.key] = (groups[e.key] or 0) + 1 end
+            entries[#entries + 1] = e
         end
         if i % 5000 == 0 then task.wait() end   -- tránh đơ khung hình khi map lớn
     end
-    doorCache, doorCacheAt = out, os.clock()
+    -- loại prompt đã học là đúng cửa (>= 2 lần kẹo tăng) và có >= 3 prompt cùng loại trên map => chỉ nhận loại đó
+    local strictKeys, strict = {}, false
+    for key, n in pairs(groups) do
+        if (doorSig[key] or 0) >= 2 and n >= 3 then strictKeys[key] = true; strict = true end
+    end
+    local out = {}
+    for _, e in ipairs(entries) do
+        local n = groups[e.key] or 0
+        local s = e.score
+        if s > 0 and not D.Filter then
+            if n >= 10 then s = s + 2 elseif n >= 4 then s = s + 1 end
+            local okc = doorSig[e.key] or 0
+            if okc >= 2 then s = s + 10 elseif okc == 1 then s = s + 3 end
+            if (sigFail[e.key] or 0) >= 4 and okc == 0 then s = -100 end
+        end
+        e.final, e.group = s, n
+        e.accepted = s >= D.MinScore and (D.Filter ~= nil or not strict or strictKeys[e.key] == true or s >= 14)
+        if e.accepted then out[#out + 1] = e end
+    end
+    -- chưa prompt nào đủ điểm: thử các prompt lặp lại nhiều lần (một dãy nhà) có chút điểm; gõ xong kẹo tăng thì tự học, không tăng thì tự loại
+    if #out == 0 and not D.Filter then
+        for _, e in ipairs(entries) do
+            if e.final >= D.ExploreScore and e.group >= D.ExploreGroup then
+                e.accepted = true
+                out[#out + 1] = e
+            end
+        end
+        if #out > 0 and not doorExploring then
+            log("dò cửa: chưa prompt nào đủ điểm, thử " .. #out .. " prompt trùng nhau để tự học (xem nút 'Dò cửa')")
+        end
+        doorExploring = #out > 0
+    else
+        doorExploring = false
+    end
+    doorAll, doorCache, doorCacheAt = entries, out, os.clock()
     return out
 end
 
--- Cửa gần nhất chưa gõ (hoặc đã hết thời gian chờ gõ lại)
+local function doorStop(pp)
+    return math.min(CFG.WalkStopDistance, math.max(pp.MaxActivationDistance - 2, 2))
+end
+
+local function nearRecent(pos, now)
+    for i = #doorSpots, 1, -1 do
+        local s = doorSpots[i]
+        if now - s.t >= CFG.Door.Revisit then
+            table.remove(doorSpots, i)
+        elseif (s.pos - pos).Magnitude < 3.5 then
+            return true
+        end
+    end
+    return false
+end
+
+local function markDoorBad(pp, why)
+    local n = (doorFails[pp] or 0) + 1
+    doorFails[pp] = n
+    local wait = math.min(600, 30 * 2 ^ (n - 1))
+    doorBad[pp] = os.clock() + wait
+    log(string.format("cửa '%s': tạm bỏ %.0fs (%s)", pp.Parent and pp.Parent.Name or "?", wait, why))
+end
+
+-- Chọn cửa: lọc theo điểm/thời gian chờ, lấy vài cửa gần nhất theo đường chim bay rồi so ĐƯỜNG ĐI THẬT.
+-- Trả về pp, độ dài đường, số ứng viên
 local function nextDoor()
     local h = hrp()
     if not h then return nil end
-    local now, best, bestD = os.clock(), nil, math.huge
-    for _, pp in ipairs(scanDoors()) do
-        if pp.Parent and pp.Enabled then
+    local now = os.clock()
+    local cands = {}
+    for _, e in ipairs(scanDoors()) do
+        local pp = e.pp
+        if pp.Parent and pp.Enabled and (doorBad[pp] or 0) <= now then
             local last = doorVisited[pp]
             if not last or now - last >= CFG.Door.Revisit then
                 local pos = promptPos(pp)
-                if pos then
+                if pos and not nearRecent(pos, now) then
                     local d = (pos - h.Position).Magnitude
-                    if d < bestD and (not CFG.Door.MaxDistance or d <= CFG.Door.MaxDistance) then
-                        best, bestD = pp, d
+                    if not CFG.Door.MaxDistance or d <= CFG.Door.MaxDistance then
+                        cands[#cands + 1] = { pp = pp, pos = pos, d = d }
                     end
                 end
             end
         end
     end
-    return best, bestD
+    table.sort(cands, function(a, b) return a.d < b.d end)
+    local best, bestLen
+    local routed, unreachable = 0, 0
+    for _, c in ipairs(cands) do
+        if routed >= CFG.Door.PlanTop or unreachable >= 8 then break end
+        local _, part = promptPos(c.pp)
+        local len = routeLength(c.pos, part, doorStop(c.pp), c.pp.RequiresLineOfSight)
+        if len then
+            routed = routed + 1
+            if not bestLen or len < bestLen then best, bestLen = c.pp, len end
+        else
+            unreachable = unreachable + 1
+            markDoorBad(c.pp, "không có đường tới")
+        end
+    end
+    return best, bestLen, #cands
 end
 
 -- Đi tới một cửa, gõ (kích prompt), kiểm tra kẹo có tăng không. Mỗi lần gọi xử lý đúng MỘT cửa.
 local function knockNext()
-    local pp = nextDoor()
+    local pp, len = nextDoor()
     if not pp then
         if os.clock() - doorIdleLogAt > 30 then
             doorIdleLogAt = os.clock()
             local n = #scanDoors(true)
-            log(n == 0 and "gõ cửa: không thấy prompt cửa nào (bấm 'Dò cửa' để xem prompt quanh bạn)"
-                or "gõ cửa: hết cửa chưa gõ, đợi hết thời gian chờ gõ lại")
+            log(n == 0 and "gõ cửa: không thấy prompt cửa nào (bấm 'Dò cửa' để xem điểm của từng prompt)"
+                or "gõ cửa: chưa có cửa nào đi tới được hoặc đang chờ gõ lại")
         end
         task.wait(3)
         return false
     end
     local pos, part = promptPos(pp)
-    local stop = math.min(CFG.WalkStopDistance, math.max(pp.MaxActivationDistance - 2, 2))
+    local stop = doorStop(pp)
     local before = readCandy()
     markAction("door")
-    if not moveTo(CFrame.new(pos), stop, part) then
-        doorVisited[pp] = os.clock()    -- không đi tới được: tạm bỏ qua cửa này
+    log(string.format("tới cửa '%s' (đường đi ~%.0f studs)", pp.Parent and pp.Parent.Name or "?", len or 0))
+
+    local ok, why = moveTo(CFrame.new(pos), stop, part, pp.RequiresLineOfSight)
+    if not ok then
+        if why ~= "aborted" and why ~= "timeout" then markDoorBad(pp, why or "?") end   -- chết/tắt auto thì không phạt cửa
         return false
     end
     if not (state.enabled and state.doors) or not pp.Parent then return false end
+
+    -- chờ hết choáng, và nếu bị đẩy ra xa trong lúc tới nơi thì đi lại một lần
+    local hum = humanoid()
+    if hum and isImmobile(hum) then waitMobile() end
+    local h = hrp()
+    if not h then return false end
+    if (h.Position - pos).Magnitude > pp.MaxActivationDistance - 0.5 then
+        local ok2 = moveTo(CFrame.new(pos), stop, part, pp.RequiresLineOfSight)
+        h = hrp()
+        if not (ok2 and h) then return false end
+    end
+    if not pp.Enabled then
+        doorVisited[pp] = os.clock()    -- cửa vừa bị tắt (đã gõ rồi / người khác gõ)
+        return false
+    end
 
     markAction("knock")
     local okF, errF = pcall(function()
@@ -788,6 +1234,7 @@ local function knockNext()
         end
     end)
     doorVisited[pp] = os.clock()
+    doorSpots[#doorSpots + 1] = { pos = pos, t = os.clock() }
     if not okF then
         log("gõ cửa lỗi:", tostring(errF))
         return false
@@ -795,16 +1242,27 @@ local function knockNext()
     doorKnocks = doorKnocks + 1
     jwait(CFG.Door.AfterKnock)
     local after = readCandy()
+    local t0 = os.clock()
+    while before and after and after <= before and os.clock() - t0 < CFG.Door.ConfirmExtra and state.enabled do
+        task.wait(0.3)      -- kẹo có thể cập nhật chậm: chờ thêm rồi mới kết luận
+        after = readCandy()
+    end
+
+    local key = doorKey(pp)
+    local name = pp.Parent and pp.Parent.Name or "?"
     if before and after then
         if after > before then
-            log(string.format("gõ cửa #%d: +%d kẹo (%d/%d) | %s", doorKnocks, after - before, after,
-                CFG.CandyMax, pp.Parent.Name))
+            doorFails[pp] = nil
+            doorSig[key] = (doorSig[key] or 0) + 1
+            if doorSig[key] <= 2 or doorSig[key] % 10 == 0 then saveItems() end
+            log(string.format("gõ cửa #%d: +%d kẹo (%d/%d) | %s", doorKnocks, after - before, after, CFG.CandyMax, name))
         else
+            sigFail[key] = (sigFail[key] or 0) + 1
             doorVisited[pp] = os.clock() + CFG.Door.NoGainExtra
-            log(string.format("gõ cửa #%d: kẹo không tăng (%d) | %s, tạm bỏ cửa này", doorKnocks, after, pp.Parent.Name))
+            log(string.format("gõ cửa #%d: kẹo không tăng (%d) | %s, tạm bỏ cửa này", doorKnocks, after, name))
         end
     else
-        log(string.format("gõ cửa #%d: %s (không đọc được kẹo để xác nhận)", doorKnocks, pp.Parent.Name))
+        log(string.format("gõ cửa #%d: %s (không đọc được kẹo để xác nhận)", doorKnocks, name))
     end
     return true
 end
@@ -820,7 +1278,9 @@ task.spawn(function()
             log("tripwire: có lệnh Kick bị chặn, auto đã tắt")
             if ui.refresh then ui.refresh() end
         end
-        if state.enabled and not state.busy then
+        if state.enabled and not state.busy and not hrp() then
+            task.wait(1.5)      -- đang chết/hồi sinh: chờ nhân vật sẵn sàng
+        elseif state.enabled and not state.busy then
             local cur, max = readCandy()
             if cur and max and cur >= max then
                 if #items == 0 and not CFG.BuyFunction then
@@ -989,6 +1449,20 @@ local function selfTest()
     log("thiếu hàm executor:", #missing == 0 and "không" or table.concat(missing, ", "))
 end
 
+local function toggleBuyMax()
+    CFG.BuyMax = not CFG.BuyMax
+    saveItems()
+    log("mua hết kẹo cho món đã chọn:", CFG.BuyMax and "BẬT" or "TẮT (mỗi món 1 lần)")
+    if ui.refresh then ui.refresh() end
+end
+
+local function clearSelection()
+    CFG.Selected = {}
+    saveItems()
+    log("đã bỏ chọn hết: auto mua mỗi món 1 lần theo thứ tự ưu tiên")
+    if ui.refreshPicker then ui.refreshPicker() end
+end
+
 local function toggleDoors()
     state.doors = not state.doors
     if state.doors then doorCacheAt = -1e9 end
@@ -997,33 +1471,39 @@ local function toggleDoors()
     if ui.refresh then ui.refresh() end
 end
 
--- Liệt kê prompt cửa script nhận ra; nếu không có thì liệt kê mọi prompt trong 60 studs để chỉnh Keywords
+-- Liệt kê prompt cửa script nhận ra, kèm điểm và lý do; nếu không có thì liệt kê prompt quanh bạn (trong 60 studs) để chỉnh Keywords
 local function probeDoors()
     local h = hrp()
     local list = scanDoors(true)
-    log("dò cửa: khớp", #list, "prompt")
-    local rows = {}
-    for _, pp in ipairs(list) do
-        local pos = promptPos(pp)
-        rows[#rows + 1] = { pp = pp, d = (h and pos) and (pos - h.Position).Magnitude or math.huge }
-    end
-    table.sort(rows, function(a, b) return a.d < b.d end)
-    for i = 1, math.min(#rows, 4) do
-        local pp = rows[i].pp
-        log(string.format("  %.0fst %s '%s' '%s' hold=%s", rows[i].d, pp:GetFullName(), pp.ActionText, pp.ObjectText,
-            tostring(pp.HoldDuration)))
-    end
-    if #rows == 0 and h then
-        local near = {}
-        for _, d in ipairs(workspace:GetDescendants()) do
-            if d:IsA("ProximityPrompt") then
-                local pos = promptPos(d)
-                if pos and (pos - h.Position).Magnitude <= 60 then near[#near + 1] = d end
-            end
+    local learned = {}
+    for key, n in pairs(doorSig) do learned[#learned + 1] = key .. " x" .. n end
+    log(string.format("dò cửa: nhận %d prompt (điểm tối thiểu %d)%s", #list, CFG.Door.MinScore,
+        #learned > 0 and (" | đã học: " .. table.concat(learned, "; ")) or " | chưa học chữ ký nào"))
+    local acc, nearAll = {}, {}
+    for _, e in ipairs(doorAll) do
+        local pos = promptPos(e.pp)
+        if pos then
+            e.dist = h and (pos - h.Position).Magnitude or math.huge
+            if e.accepted then acc[#acc + 1] = e end
+            if e.dist <= 60 then nearAll[#nearAll + 1] = e end
         end
-        log("không khớp prompt nào; trong 60 studs có", #near, "prompt:")
-        for i = 1, math.min(#near, 6) do
-            log(string.format("  %s '%s' '%s'", near[i]:GetFullName(), near[i].ActionText, near[i].ObjectText))
+    end
+    local function byDist(a, b) return a.dist < b.dist end
+    table.sort(acc, byDist)
+    table.sort(nearAll, byDist)
+    for i = 1, math.min(#acc, 3) do
+        local e = acc[i]
+        local pp = e.pp
+        log(string.format("  %.0fst điểm %d (nhóm %d) '%s' '%s' hold=%s act=%s [%s]", e.dist, e.final, e.group,
+            pp.ActionText, pp.ObjectText, tostring(pp.HoldDuration), tostring(pp.MaxActivationDistance), e.why))
+        log("    " .. pp:GetFullName())
+    end
+    if #acc == 0 then
+        log(string.format("không có prompt nào đủ điểm; trong 60 studs có %d prompt:", #nearAll))
+        for i = 1, math.min(#nearAll, 6) do
+            local e = nearAll[i]
+            log(string.format("  %.0fst điểm %d '%s' '%s' [%s] %s", e.dist, e.final, e.pp.ActionText, e.pp.ObjectText,
+                e.why, e.pp:GetFullName()))
         end
         log("=> đứng gần một cửa nhà rồi bấm Dò cửa, sau đó Copy log gửi mình")
     end
@@ -1056,7 +1536,7 @@ local function buildGui()
         c.Parent = o
     end
 
-    local fullH = 28 + LOGH + 4 * ROWH + 46 + 14
+    local fullH = 28 + LOGH + 5 * ROWH + 46 + 14
     local main = Instance.new("Frame")
     main.Size = UDim2.fromOffset(W, fullH)
     main.Position = UDim2.new(0, 8, 0, 60)
@@ -1172,9 +1652,127 @@ local function buildGui()
     local btnTest = mkBtn("Thử đi witch", 0, 3, testWalk)
     local btnDoor = mkBtn("Gõ cửa: TẮT", 1, 3, toggleDoors)
     mkBtn("Dò cửa", 2, 3, probeDoors)
+    mkBtn("Chọn đồ", 0, 4, function() if ui.openPicker then ui.openPicker() end end)
+    local btnMax = mkBtn("Mua hết: BẬT", 1, 4, toggleBuyMax)
+    mkBtn("Bỏ chọn", 2, 4, clearSelection)
+
+    -- bảng chọn đồ mua ở witch (phủ lên bảng chính; bấm "Xong" để lưu và đóng)
+    local pop = Instance.new("Frame")
+    pop.Size = UDim2.fromOffset(W, 296)
+    pop.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
+    pop.BorderSizePixel = 0
+    pop.Active = true
+    pop.Visible = false
+    pop.ZIndex = 10
+    pop.Parent = sg
+    corner(pop, 8)
+
+    local pTitle = Instance.new("TextLabel")
+    pTitle.Position = UDim2.fromOffset(6, 4)
+    pTitle.Size = UDim2.new(1, -12, 0, 16)
+    pTitle.BackgroundTransparency = 1
+    pTitle.Text = "Chọn đồ mua ở witch"
+    pTitle.TextXAlignment = Enum.TextXAlignment.Left
+    pTitle.Font = Enum.Font.GothamBold
+    pTitle.TextSize = 13
+    pTitle.TextColor3 = Color3.fromRGB(235, 235, 245)
+    pTitle.Parent = pop
+
+    local pHint = Instance.new("TextLabel")
+    pHint.Position = UDim2.fromOffset(6, 21)
+    pHint.Size = UDim2.new(1, -12, 0, 32)
+    pHint.BackgroundTransparency = 1
+    pHint.Text = "Chọn món: khi 500/500 sẽ mua hết số kẹo cho món đó. Không chọn gì: mua mỗi món 1 lần. Số sau dấu · là giá đã học."
+    pHint.TextWrapped = true
+    pHint.TextXAlignment = Enum.TextXAlignment.Left
+    pHint.TextYAlignment = Enum.TextYAlignment.Top
+    pHint.Font = Enum.Font.Gotham
+    pHint.TextSize = 10
+    pHint.TextColor3 = Color3.fromRGB(170, 170, 190)
+    pHint.Parent = pop
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Position = UDim2.fromOffset(6, 56)
+    scroll.Size = UDim2.new(1, -12, 0, 190)
+    scroll.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 6
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.Parent = pop
+    corner(scroll, 6)
+    local lay = Instance.new("UIListLayout")
+    lay.Padding = UDim.new(0, 3)
+    lay.Parent = scroll
+
+    local rowBtns = {}
+    local OFFC, ONC = Color3.fromRGB(52, 52, 64), Color3.fromRGB(40, 130, 70)
+    local function refreshPicker()
+        for name, b in pairs(rowBtns) do
+            local on = CFG.Selected[name]
+            local cost = learnedCost[name] or CFG.Prices[name]
+            b.Text = (on and "[x] " or "[  ] ") .. name .. (cost and ("  · " .. cost) or "")
+            b.BackgroundColor3 = on and ONC or OFFC
+        end
+    end
+    for _, name in ipairs(CFG.ItemNames) do
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, -8, 0, 30)
+        b.TextXAlignment = Enum.TextXAlignment.Left
+        b.TextTruncate = Enum.TextTruncate.AtEnd
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 11
+        b.TextColor3 = Color3.fromRGB(235, 235, 245)
+        b.BorderSizePixel = 0
+        b.AutoButtonColor = true
+        b.Parent = scroll
+        corner(b, 5)
+        b.Activated:Connect(function()
+            CFG.Selected[name] = (not CFG.Selected[name]) or nil
+            refreshPicker()
+        end)
+        rowBtns[name] = b
+    end
+    ui.refreshPicker = refreshPicker
+    refreshPicker()
+
+    local function pBtn(text, x, w, cb)
+        local b = Instance.new("TextButton")
+        b.Position = UDim2.fromOffset(x, 252)
+        b.Size = UDim2.fromOffset(w, 32)
+        b.Text = text
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 12
+        b.TextColor3 = Color3.fromRGB(235, 235, 245)
+        b.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
+        b.BorderSizePixel = 0
+        b.Parent = pop
+        corner(b, 6)
+        b.Activated:Connect(function() local ok, e = pcall(cb); if not ok then log("lỗi nút:", e) end end)
+    end
+    local pw = (W - 12 - 8) / 3
+    pBtn("Chọn hết", 6, pw, function()
+        for _, n in ipairs(CFG.ItemNames) do CFG.Selected[n] = true end
+        refreshPicker()
+    end)
+    pBtn("Bỏ hết", 6 + pw + 4, pw, function() CFG.Selected = {}; refreshPicker() end)
+    pBtn("Xong", 6 + 2 * (pw + 4), pw, function()
+        pop.Visible = false
+        saveItems()
+        local n, names = 0, {}
+        for _, nm in ipairs(CFG.ItemNames) do
+            if CFG.Selected[nm] then n = n + 1; names[#names + 1] = nm end
+        end
+        log(n == 0 and "chưa chọn món nào: mỗi món sẽ mua 1 lần" or ("đã chọn " .. n .. " món: " .. table.concat(names, ", ")))
+    end)
+    ui.openPicker = function()
+        pop.Position = main.Position
+        pop.Visible = true
+        refreshPicker()
+    end
 
     -- thanh kéo tốc độ đi bộ (kéo hết bên trái = mặc định của game)
-    local sy = y0 + 4 * ROWH + 2
+    local sy = y0 + 5 * ROWH + 2
     local speedLabel = Instance.new("TextLabel")
     speedLabel.Position = UDim2.fromOffset(6, sy)
     speedLabel.Size = UDim2.new(1, -12, 0, 16)
@@ -1258,6 +1856,8 @@ local function buildGui()
         btnTest.BackgroundColor3 = state.testing and Color3.fromRGB(170, 120, 40) or OFF
         btnDoor.Text = state.doors and "Gõ cửa: BẬT" or "Gõ cửa: TẮT"
         btnDoor.BackgroundColor3 = state.doors and ON or OFF
+        btnMax.Text = CFG.BuyMax and "Mua hết: BẬT" or "Mua hết: TẮT"
+        btnMax.BackgroundColor3 = CFG.BuyMax and ON or OFF
     end
     ui.refresh()
 end
@@ -1293,6 +1893,8 @@ genv.GPO_CS_Unload = function()
     ui.log = nil
     ui.refresh = nil
     ui.refreshSpeed = nil
+    ui.refreshPicker = nil
+    ui.openPicker = nil
 end
 
 loadItems()
