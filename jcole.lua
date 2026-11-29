@@ -34,6 +34,7 @@ local CFG = {
     StrikeMinCandy = 250,           -- chỉ tính "mua không trừ kẹo" khi kẹo >= số này (chưa tinh chỉnh)
     -- Di chuyển: đi bộ bằng PathfindingService + Humanoid:MoveTo (tốc độ do WalkSpeed của game quyết định)
     WalkStopDistance = 6,           -- dừng khi cách witch/cửa bấy nhiêu studs (chưa tinh chỉnh; nên nhỏ hơn MaxActivationDistance của prompt)
+    WitchStopDistance = 2,          -- đứng sát witch: dừng khi cách prompt/witch bấy nhiêu studs (nhỏ hơn = sát hơn)
     WalkApproachRadius = 5,         -- bán kính tối đa của các điểm đứng thử quanh đích (tự thu nhỏ theo WalkStopDistance)
     WalkApproachTries = 4,          -- số điểm đứng gần nhất được tính đường thật để chọn đường ngắn nhất
     WalkMaxRetries = 5,             -- số lần tính lại đường LIÊN TIẾP mà không tiến gần đích hơn thì bỏ điểm đó (bị choáng không tính)
@@ -430,6 +431,19 @@ local function readCandy()
     end
     local pg = lp:FindFirstChildOfClass("PlayerGui")
     if not pg then return nil end
+    -- đường dẫn đã dò được bằng nút Kiểm tra: PlayerGui.CandyIndicator.CandyBox.Price
+    local known = pg:FindFirstChild("CandyIndicator")
+    known = known and known:FindFirstChild("CandyBox")
+    known = known and known:FindFirstChild("Price")
+    if known and known:IsA("TextLabel") then
+        local a, b = parse(known)
+        if a then candyLabel = known; return a, b end
+        local low = known.Text:lower()
+        if low:find("max", 1, true) or low:find("full", 1, true) then
+            candyLabel = known
+            return CFG.CandyMax, CFG.CandyMax
+        end
+    end
     for _, d in ipairs(pg:GetDescendants()) do
         if d:IsA("TextLabel") and d ~= ui.log then
             local a, b = parse(d)
@@ -921,16 +935,108 @@ end
 
 local serverOk = 0          -- số lệnh mua được server xác nhận (InvokeServer trả về true) trong lượt mua hiện tại
 
+local function witchPrompt(witch)
+    return witch:FindFirstChildWhichIsA("ProximityPrompt", true)
+end
+
+-- Vị trí để đứng gần: ưu tiên vị trí của ProximityPrompt (nơi bấm mở shop), không có thì dùng tâm model witch
+local function witchPoint(witch)
+    local pp = witchPrompt(witch)
+    local par = pp and pp.Parent
+    if par then
+        if par:IsA("BasePart") then return par.Position end
+        if par:IsA("Attachment") then return par.WorldPosition end
+        if par:IsA("Model") then return par:GetPivot().Position end
+    end
+    return witch:GetPivot().Position
+end
+
+-- Khoảng cách tối đa vẫn coi là "đang đứng cạnh witch" (witch có va chạm nên thường không áp sát tới WitchStopDistance được)
+local function witchReach(witch)
+    local pp = witchPrompt(witch)
+    local r = CFG.WitchStopDistance + 3
+    if pp then r = math.min(r, math.max(pp.MaxActivationDistance - 1, CFG.WitchStopDistance)) end
+    return r
+end
+
 local function nearWitch(witch)
     local h = hrp()
-    return h ~= nil and (h.Position - witch:GetPivot().Position).Magnitude <= CFG.WalkStopDistance + 3
+    return h ~= nil and (h.Position - witchPoint(witch)).Magnitude <= witchReach(witch)
+end
+
+-- Đoán bảng shop đã mở chưa: có chữ tên món (trong ItemNames) đang hiện trên màn hình
+local function shopOpen()
+    local pg = lp:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    local names = {}
+    for _, n in ipairs(CFG.ItemNames) do names[#names + 1] = n:lower() end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and d ~= ui.log and d.Text ~= "" then
+            local t = d.Text:lower()
+            for _, n in ipairs(names) do
+                if t:find(n, 1, true) then
+                    local vis, c = true, d
+                    while c and c ~= pg do
+                        if (c:IsA("GuiObject") and not c.Visible) or (c:IsA("ScreenGui") and not c.Enabled) then
+                            vis = false
+                            break
+                        end
+                        c = c.Parent
+                    end
+                    if vis then return true end
+                    break
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function moveToWitch(witch)
+    if moveTo(CFrame.new(witchPoint(witch)), CFG.WitchStopDistance, witch) then return true end
+    -- áp sát tới mức đó có thể bị witch chặn: đã đủ gần để bấm prompt thì vẫn tính là tới nơi
+    local h = hrp()
+    if h and (h.Position - witchPoint(witch)).Magnitude <= witchReach(witch) then
+        log("witch: không áp sát được tới", CFG.WitchStopDistance, "studs nhưng đã đủ gần để bấm prompt")
+        return true
+    end
+    return false
 end
 
 local function interactWitch(witch)
-    if CFG.InteractWithWitch and fireproximityprompt then
-        local pp = witch:FindFirstChildWhichIsA("ProximityPrompt", true)
-        if pp then pcall(fireproximityprompt, pp); task.wait(CFG.AfterInteractDelay) end
+    if not CFG.InteractWithWitch then return end
+    local pp = witchPrompt(witch)
+    if not pp then return log("witch: không thấy ProximityPrompt để mở shop") end
+    for attempt = 1, 2 do
+        local h = hrp()
+        if not h then return end
+        local d = (h.Position - witchPoint(witch)).Magnitude
+        if d > pp.MaxActivationDistance + 1 then
+            log(string.format("witch: đang cách %.1f studs (prompt bấm được trong %.0f): đi sát hơn", d, pp.MaxActivationDistance))
+            if not moveToWitch(witch) then return end
+        end
+        pcall(function()
+            if pp.HoldDuration > 0 then
+                pp:InputHoldBegin()
+                task.wait(pp.HoldDuration + 0.15)
+                pp:InputHoldEnd()
+            elseif fireproximityprompt then
+                fireproximityprompt(pp)
+            else
+                pp:InputHoldBegin()
+                task.wait(0.1)
+                pp:InputHoldEnd()
+            end
+        end)
+        task.wait(CFG.AfterInteractDelay)
+        if shopOpen() then
+            log("witch: bảng shop đã mở")
+            return true
+        end
+        if attempt == 1 then log("witch: chưa thấy bảng shop, bấm lại") end
     end
+    log("witch: vẫn chưa thấy bảng shop (có thể không nhận ra được chữ); vẫn thử mua")
+    return false
 end
 
 -- Bị đánh văng khỏi witch giữa chừng: chờ hết choáng, đi lại tới witch, bấm prompt lại. false nếu không quay lại được.
@@ -941,7 +1047,7 @@ local function ensureAtWitch(witch)
         if not hrp() then return false end
         if nearWitch(witch) then return true end
         log("bị đẩy ra xa witch: đi lại để mua tiếp")
-        if not moveTo(witch:GetPivot(), CFG.WalkStopDistance, witch) then return false end
+        if not moveToWitch(witch) then return false end
         interactWitch(witch)
     end
     return nearWitch(witch)
@@ -953,7 +1059,7 @@ local function buyAll()
     local h0 = hrp()
     local origin = h0 and h0.CFrame
     if not origin then return false end
-    if not moveTo(witch:GetPivot(), CFG.WalkStopDistance, witch) then return false end
+    if not moveToWitch(witch) then return false end
     interactWitch(witch)
 
     local list = items
@@ -1360,6 +1466,7 @@ end
 
 -- ===== Vòng lặp chính =====
 local alive, fails = true, 0
+local lastStatusAt = -1e9
 task.spawn(function()
     while alive do
         jwait(CFG.CheckInterval)
@@ -1373,6 +1480,12 @@ task.spawn(function()
             task.wait(1.5)      -- đang chết/hồi sinh: chờ nhân vật sẵn sàng
         elseif state.enabled and not state.busy then
             local cur, max = readCandy()
+            if os.clock() - lastStatusAt > 20 then
+                lastStatusAt = os.clock()
+                log(string.format("auto: kẹo %s | gõ cửa %s | %d món", cur and (cur .. "/" .. max)
+                    or ("KHÔNG đọc được" .. (candyLabel and (" (nhãn='" .. candyLabel.Text:sub(1, 24) .. "')") or "")),
+                    state.doors and "BẬT" or "TẮT", #items))
+            end
             if cur and max and cur >= max then
                 if #items == 0 and not CFG.BuyFunction then
                     log("kẹo đầy nhưng chưa có món nào được ghi (Ghi -> mua thủ công -> Tạo từ mẫu)")
@@ -1487,14 +1600,14 @@ local function testWalk()
         local t0 = os.clock()
         local ok, res = pcall(function()
             log("thử đi: bắt đầu đi bộ tới", witch.Name)
-            if not moveTo(witch:GetPivot(), CFG.WalkStopDistance, witch) then return false end
+            if not moveToWitch(witch) then return false end
             local h = hrp()
-            local d = h and (h.Position - witch:GetPivot().Position).Magnitude or -1
+            local d = h and (h.Position - witchPoint(witch)).Magnitude or -1
             local el = os.clock() - t0
             local travelled = h and (h.Position - origin.Position).Magnitude or 0
             local hum = humanoid()
-            log(string.format("thử đi: TỚI NƠI sau %.1fs, cách witch %.1f studs (WalkStopDistance = %s)",
-                el, d, tostring(CFG.WalkStopDistance)))
+            log(string.format("thử đi: TỚI NƠI sau %.1fs, cách witch %.1f studs (WitchStopDistance = %s)",
+                el, d, tostring(CFG.WitchStopDistance)))
             log(string.format("thử đi: đường thẳng %.0f studs, trung bình %.1f studs/s, WalkSpeed hiện tại %s",
                 travelled, travelled / math.max(el, 0.1), hum and tostring(hum.WalkSpeed) or "?"))
             if CFG.ReturnAfterBuy and state.testing then
