@@ -261,6 +261,20 @@ local function nameMatches(n)
     return false
 end
 
+local function descArgs(args, n)
+    local t = {}
+    for i = 1, n do
+        local v = args[i]
+        local ty = typeof(v)
+        if ty == "string" then t[#t + 1] = i .. ':"' .. v:sub(1, 40) .. '"'
+        elseif ty == "number" or ty == "boolean" then t[#t + 1] = i .. ":" .. tostring(v)
+        elseif ty == "Instance" then t[#t + 1] = i .. ":" .. v:GetFullName()
+        elseif v == nil then t[#t + 1] = i .. ":nil"
+        else t[#t + 1] = i .. ":" .. ty end
+    end
+    return table.concat(t, " | ")
+end
+
 genv.GPO_CS_OnRemote = function(self, method, ...)
     if not state.recording or typeof(self) ~= "Instance" then return end
     if not (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then return end
@@ -283,7 +297,7 @@ genv.GPO_CS_OnRemote = function(self, method, ...)
     if not p then return end
     captured[#captured + 1] = { remote = p, method = method, n = n, args = encArgs }
     if #captured > 50 then table.remove(captured, 1) end
-    log("bắt:", table.concat(p, "."), method, "args:", n)
+    log("bắt:", table.concat(p, "."), method, "|", descArgs(args, n))
 end
 
 -- ===== Protection =====
@@ -822,6 +836,7 @@ local function tryBuild(tpl)
                         end
                     end
                     local fn, out = fits[1][2], {}
+                    log("mẫu dùng remote:", table.concat(tpl.remote, "."), tpl.method, "|", describeArgs(tpl))
                     for _, name in ipairs(CFG.ItemNames) do
                         if not CFG.Skip[name] then
                             local copy = HttpService:JSONDecode(HttpService:JSONEncode(tpl))
@@ -881,7 +896,17 @@ local function buyOne(it, label)
             ok, err = false, "không tìm thấy remote"
         else
             local args = {}
-            for j = 1, it.n do args[j] = dec(it.args[j]) end
+            local missing
+            for j = 1, it.n do
+                args[j] = dec(it.args[j])
+                if args[j] == nil and it.args[j].t == "i" and not missing then
+                    missing = j .. ":" .. table.concat(it.args[j].p, ".")
+                end
+            end
+            if missing then
+                inOwnCall = false
+                return false, "tham số Instance không tìm thấy trong game (" .. missing .. ")"
+            end
             ok, err = pcall(function()
                 if it.method == "InvokeServer" then
                     return remote:InvokeServer(table.unpack(args, 1, it.n))
@@ -972,11 +997,15 @@ local function buyAll()
                 break
             end
             local again = false
+            if bought == 0 and displacedTries == 0 and it.remote then
+                log("gửi:", table.concat(it.remote, "."), it.method, "|", describeArgs(it))
+            end
             local ok, err = buyOne(it, label)
             if not ok then
                 log("lỗi khi mua", label, tostring(err))
                 break
             end
+            if err ~= nil then log("server trả về:", tostring(err)) end
             jwait(CFG.BuyDelay + CFG.ConfirmDelay)
             local after = readCandy()
             if before and after then
