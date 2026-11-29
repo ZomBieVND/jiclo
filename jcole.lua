@@ -919,6 +919,8 @@ local function buyOne(it, label)
     return ok, err
 end
 
+local serverOk = 0          -- số lệnh mua được server xác nhận (InvokeServer trả về true) trong lượt mua hiện tại
+
 local function nearWitch(witch)
     local h = hrp()
     return h ~= nil and (h.Position - witch:GetPivot().Position).Magnitude <= CFG.WalkStopDistance + 3
@@ -1006,8 +1008,22 @@ local function buyAll()
                 break
             end
             if err ~= nil then log("server trả về:", tostring(err)) end
+            if err == false then
+                log("mua", label, "-> server từ chối (false)")
+                break
+            end
+            local accepted = (err == true)      -- server xác nhận đã nhận lệnh mua
             jwait(CFG.BuyDelay + CFG.ConfirmDelay)
             local after = readCandy()
+            if accepted and before and after and after >= before then
+                -- nhãn kẹo có thể cập nhật chậm: chờ thêm tối đa 2.5s
+                local tw = os.clock()
+                while after >= before and os.clock() - tw < 2.5 and (state.enabled or state.testing) do
+                    task.wait(0.25)
+                    after = readCandy() or after
+                end
+            end
+            if accepted then serverOk = serverOk + 1 end
             if before and after then
                 local d = before - after
                 if d > 0 then
@@ -1015,6 +1031,11 @@ local function buyAll()
                     noDeduct[label] = 0
                     bought = bought + 1
                     log("mua", label, "-> kẹo", before, "=>", after)
+                elseif accepted then
+                    -- server nói đã mua nhưng nhãn kẹo chưa đổi: tin server, không tính là "không trừ kẹo", không lặp lại
+                    bought = bought + 1
+                    log("mua", label, "-> server xác nhận (true) nhưng nhãn kẹo chưa đổi:", before, "=>", after)
+                    break
                 elseif displacedTries < 3 and (os.clock() - lastHurt < 3 or not nearWitch(witch)) then
                     -- không trừ kẹo vì vừa bị đánh/đẩy ra xa (server có thể từ chối do xa witch): thử lại, không tính là "đã sở hữu"
                     displacedTries = displacedTries + 1
@@ -1359,12 +1380,18 @@ task.spawn(function()
                 else
                     state.busy = true
                     genv.GPO_CandyShopBusy = true
+                    serverOk = 0
                     local ok, err = pcall(buyAll)
                     state.busy = false
                     genv.GPO_CandyShopBusy = false
                     if not ok then log("lỗi:", err) end
                     task.wait(2)
                     local c2, m2 = readCandy()
+                    if c2 and m2 and c2 >= m2 and serverOk > 0 then
+                        log("server đã xác nhận mua nhưng nhãn kẹo chưa cập nhật: chờ thêm 5s")
+                        task.wait(5)
+                        c2, m2 = readCandy()
+                    end
                     if c2 and m2 and c2 >= m2 then
                         fails = fails + 1
                         log("kẹo vẫn đầy sau khi mua, lần", fails)
